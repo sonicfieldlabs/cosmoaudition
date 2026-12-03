@@ -13,11 +13,11 @@
   "dependencies": {
     "@cosmoaudition/core": "workspace:*",
     "@cosmoaudition/masa": "workspace:*",
-    "@hono/node-server": "2.1.6",
-    "hono": "^4.13.16"
+    "@hono/node-server": "2.1.11",
+    "hono": "^4.13.23"
   },
   "devDependencies": {
     "tsx": "^4.23.15",
-    "vite": "^8.3.6"
+    "vite": "^8.4.0"
   }
 }
