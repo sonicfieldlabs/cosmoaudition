@@ -104,12 +104,22 @@ The bounded record includes:
 
 Fixture ingestion is attributed to a local fixture, not to a live provider. Failed live operations have no output. A later fixture or cache fallback is a distinct completed operation. A completed modulation receipt means “scheduled to the named engine parameter,” not “heard.” `agentRuns` remains empty until an actual authorized agent workflow exists.
 
+## Auditum Record adapter (`org.sonicfieldlabs.cosmoaudition/1`)
+
+Alongside MASA records, `@cosmoaudition/masa` implements a non-normative Auditum Record v1.0-draft2 projection under advisory profile `org.sonicfieldlabs.cosmoaudition/1` (`buildSnapshotAuditumRecord`, `buildModulationFrameAuditumRecord`, and `buildCosmoauditionAuditumCollection`). Each snapshot projects into a deterministic content-addressed DAG of `auditum.layer/1` payloads:
+
+- an `encounter` genesis layer carrying non-audio absence (`media_absence.absence_kind: "non_audio"`), source attribution metadata, privacy-safe environment metadata (omitting raw manual coordinates by default), and linkage to the validated MASA `MatterRecord` (`record_id`, `masa_version`, `profiles`, `disclosure`, `integrity_sha256`);
+- a situated signal `observation` layer (`time_basis: "utc_iso"`, `claim_permissions.heard_allowed: false` unless explicitly human-attributed) where missing, stale, or withheld channels omit `value` and carry explicit `value_status` and `absence_reason`;
+- an authored modulation `observation` layer (`claim_permissions.heard_allowed: false`) recording executed or frame-captured mapping decisions without asserting audition.
+
+The local API serves this projection at `GET /api/snapshot/auditum` (accepting the same `mode`, `lat`, `lon`, and `sources` query parameters as `/api/snapshot/masa`, plus optional `withheld=<channel-ids>` and `download=1` for attachment disposition) while preserving all loopback security headers. In the browser instrument, the Route workspace's Export Console provides an **Export Auditum** action alongside **MASA record** that fetches `/api/snapshot/auditum` and downloads a `.auditum.json` bundle descriptor ready for `@auditum/core` or downstream Auditum packing workflows. This local JSON bundle export does not pack a signed `.auditum` archive or publish remotely.
+
 ## Package responsibilities
 
 | Package | Responsibility |
 | --- | --- |
 | `@cosmoaudition/core` | source vocabulary, signal contracts, indices, executable mapping decisions, sessions |
-| `@cosmoaudition/masa` | bounded MatterRecord builder, validation, projections, receipts |
+| `@cosmoaudition/masa` | bounded MatterRecord builder, validation, projections, receipts, and `org.sonicfieldlabs.cosmoaudition/1` Auditum Record adapter |
 | `@cosmoaudition/audio-engine` | safe synthesis, imported-material path, validated control routing |
 | `@cosmoaudition/midi-engine` | deterministic MIDI projection and opt-in live output |
 | `@cosmoaudition/ui-system` | visual tokens and shared accessible primitives |

@@ -21,7 +21,11 @@ import {
   COSMOAUDITION_AUDITUM_PROFILE_ID,
   type CosmoauditionAuditumSnapshotExport,
 } from "../auditumRecord";
-import { buildSnapshotMatterRecord, type SnapshotLike } from "../snapshotRecord";
+import {
+  buildSnapshotMatterRecord,
+  MasaSnapshotInputError,
+  type SnapshotLike,
+} from "../snapshotRecord";
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
 const siblingAuditumRoot = resolve(repoRoot, "../auditum-record");
@@ -799,6 +803,27 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
     }
     if (core !== undefined) {
       expect(() => core.validateCollection(scrubbedTieCollection)).not.toThrow();
+    }
+  });
+
+  it("throws MasaSnapshotInputError rather than TypeError for missing or non-string snapshot mode/originMode", () => {
+    const base = situatedSnapshot();
+    for (const badMode of [undefined, null, 42, "", "   "]) {
+      expect(() =>
+        buildSnapshotAuditumRecord({
+          ...base,
+          mode: badMode as unknown as string,
+        }),
+      ).toThrow(MasaSnapshotInputError);
+    }
+
+    for (const badOrigin of [null, 99, "", "   "]) {
+      expect(() =>
+        buildSnapshotAuditumRecord({
+          ...base,
+          originMode: badOrigin as unknown as string,
+        }),
+      ).toThrow(MasaSnapshotInputError);
     }
   });
 });

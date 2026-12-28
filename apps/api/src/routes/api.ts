@@ -5,9 +5,11 @@ import {
   MASA_RECORD_MEDIA_TYPE,
   MasaSnapshotInputError,
   MasaSnapshotValidationError,
+  buildSnapshotAuditumRecord,
   buildSnapshotMatterRecord,
   createMasaSnapshotSummary,
   serializeSnapshotMatterRecord,
+  stableStringify,
 } from "@cosmoaudition/masa";
 import type { SnapshotLike } from "@cosmoaudition/masa";
 import {
@@ -152,6 +154,47 @@ function parseSources(
   return unknown
     ? { error: `unknown active source id: ${unknown}` }
     : { value: unique };
+}
+
+const withheldChannelIdPattern = /^[A-Za-z0-9_.:-]+$/u;
+const MAX_WITHHELD_CHANNELS = 64;
+
+function parseWithheldChannels(
+  value: string | undefined,
+): { value?: Record<string, string> } | { error: string } {
+  if (value === undefined || value.trim() === "") return {};
+  if (value.length > 2048) return { error: "withheld selection is too long." };
+  const ids = value
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (ids.length === 0 || ids.length > MAX_WITHHELD_CHANNELS) {
+    return {
+      error: `withheld must select between 1 and ${MAX_WITHHELD_CHANNELS} channel ids.`,
+    };
+  }
+  const unique = [...new Set(ids)];
+  const invalid = unique.find((id) => !withheldChannelIdPattern.test(id));
+  if (invalid !== undefined) {
+    return { error: `invalid withheld channel id: ${invalid}` };
+  }
+  return {
+    value: Object.fromEntries(
+      unique.map((id) => [id, "Withheld by operator request."]),
+    ),
+  };
+}
+
+function parseDownloadFlag(
+  value: string | undefined,
+): { value: boolean } | { error: string } {
+  if (value === undefined || value === "" || value === "0") {
+    return { value: false };
+  }
+  if (value === "1") {
+    return { value: true };
+  }
+  return { error: "download must be 0 or 1." };
 }
 
 function masaRecordHref(options: SnapshotOptions): string {
@@ -311,6 +354,55 @@ apiRoutes.get("/stream", async (context) => {
       await stream.sleep(interval);
     }
   });
+});
+
+apiRoutes.get("/snapshot/auditum", async (context) => {
+  const parsed = snapshotOptionsFromQuery(context);
+  if ("error" in parsed) {
+    return context.json({ error: parsed.error }, 400);
+  }
+  const withheld = parseWithheldChannels(context.req.query("withheld"));
+  if ("error" in withheld) {
+    return context.json({ error: withheld.error }, 400);
+  }
+  const download = parseDownloadFlag(context.req.query("download"));
+  if ("error" in download) {
+    return context.json({ error: download.error }, 400);
+  }
+
+  const snapshot = await collectSnapshot(parsed.options);
+  try {
+    const masaRecord = await buildSnapshotMatterRecord(snapshot);
+    const auditum = buildSnapshotAuditumRecord(snapshot, {
+      masaRecord,
+      ...(withheld.value === undefined
+        ? {}
+        : { withheldChannels: withheld.value }),
+    });
+    const bundle = {
+      format: "auditum/1" as const,
+      profile: auditum.profile,
+      profiles: [...auditum.profiles],
+      requiredProfiles: [] as string[],
+      logicalIds: [...auditum.logicalIds],
+      projection: "full" as const,
+      genesisId: auditum.genesisId,
+      headIds: [...auditum.headIds],
+      media: [...auditum.media],
+      layers: auditum.layers.map((entry) => entry.layer),
+      disclosures: [] as const,
+    };
+    context.header("Content-Type", "application/json; charset=UTF-8");
+    if (download.value) {
+      context.header(
+        "Content-Disposition",
+        `attachment; filename="cosmoaudition-${safeFilenamePart(snapshot.mode)}-snapshot.auditum.json"`,
+      );
+    }
+    return context.body(`${stableStringify(bundle, 2)}\n`);
+  } catch (error) {
+    return masaErrorResponse(context, error);
+  }
 });
 
 apiRoutes.get("/snapshot/masa", async (context) => {
