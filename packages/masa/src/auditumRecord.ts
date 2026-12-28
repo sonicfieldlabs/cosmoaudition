@@ -8,6 +8,8 @@ import {
   mappingCatalog,
   parseAbsoluteTime,
   type ControlDecision,
+  type ModulationAttribution,
+  type ModulationControlView,
   type ModulationFrame,
   type ObservedSignal,
   type SonicMapping,
@@ -157,6 +159,8 @@ export interface AuditumCollectionTie {
   to_genesis_id: AuditumSha256Ref;
   from_layer_id?: AuditumSha256Ref;
   to_layer_id?: AuditumSha256Ref;
+  from_time_range_ms?: [number, number];
+  to_time_range_ms?: [number, number];
   relation_type: string;
   note?: string;
 }
@@ -214,6 +218,7 @@ export interface CosmoauditionAuditumOptions {
 
 export interface CosmoauditionAuditumSnapshotExport {
   readonly profile: typeof COSMOAUDITION_AUDITUM_PROFILE_ID;
+  readonly profiles: readonly string[];
   readonly generatedAt: string;
   readonly acquisitionMode: string;
   readonly originMode: string;
@@ -223,6 +228,7 @@ export interface CosmoauditionAuditumSnapshotExport {
   readonly signalObservation: AuditumLayerEntry<AuditumObservationLayer>;
   readonly modulationObservation?: AuditumLayerEntry<AuditumObservationLayer>;
   readonly layers: readonly AuditumLayerEntry[];
+  readonly media: readonly [];
   readonly logicalIds: readonly string[];
   readonly redactedCount: number;
 }
@@ -249,15 +255,42 @@ export interface CosmoauditionAuditumCollectionOptions {
   readonly extraTies?: readonly AuditumCollectionTie[];
 }
 
+interface NormalizedModulationEntry {
+  readonly mappingId: string;
+  readonly signalId: string;
+  readonly target: string;
+  readonly status: ControlDecision["status"];
+  readonly reason: ControlDecision["reason"];
+  readonly outputValue: number | null;
+  readonly normalizedInput: number | null;
+  readonly rawNormalizedInput: number | null;
+  readonly mappingAmount: number;
+  readonly curve: SonicMapping["scale"];
+  readonly smoothingMs: number;
+  readonly missingData: SonicMapping["missingData"];
+  readonly epistemicNote: string;
+}
+
 const ADAPTER_VERSION = "0.4.0";
 const RFC3339_UTC_PATTERN =
   /^(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$/u;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const SHA256_REF_PATTERN = /^sha256:[0-9a-f]{64}$/u;
+const SAFE_HTTPS_RESOLVER_PATTERN =
+  /^https:\/\/(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]+))?(?:[/?](?:[a-zA-Z0-9._~:/?@!$&'()*+,;=-]|%[a-fA-F0-9]{2})*)?$/u;
+const INLINE_URI_PATTERN =
+  /(?<![a-z0-9_])(?:[a-z][a-z0-9+.-]*:\/\/[^\s"'<>()[\]]+|file:[^\s"'<>()[\]]+)/giu;
 const LOCAL_PATH_PATTERN =
-  /(?:file:\/\/[^\s"'`]+|(?:^|[\s("'`])(?:\/(?:Users|home|var|tmp|etc|private|Volumes|opt|srv)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+|~\/[^\s"'`]+|\.\.(?:\/|\\)))/u;
-const SECRET_KEY_PATTERN =
-  /(?:apikey|apisecret|accesstoken|authtoken|bearertoken|clientsecret|password|passphrase|privatekey|refreshtoken|secret|sessiontoken|signingkey|token|credential)/iu;
+  /(?:file:\/\/[^\s"'`]+|(?:^|[\s("'`])(?:\/(?:Users|home|var|tmp|etc|private|Volumes|opt|srv)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+|~\/[^\s"'`]+|\.\.?\/[^\s"'`]+))/gu;
+const INLINE_CREDENTIAL_PATTERN =
+  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|passphrase|private[_-]?key|secret|session[_-]?token|token|authorization)\s*[=:]\s*[^\s;,&"'`]+/giu;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu;
+const KNOWN_SECRET_PREFIX_PATTERN =
+  /\b(?:AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,})\b/gu;
+const SENSITIVE_PARAM_EXACT =
+  /^(?:accesskey|accesskeyid|accesstoken|apikey|apisecret|auth|authkey|authorization|authtoken|awsaccesskeyid|awssecretaccesskey|bearer|bearertoken|clientsecret|cookie|credential|credentials|googleaccessid|idtoken|jwt|key|keypairid|oauthsecret|oauthsignature|oauthtoken|passwd|passphrase|password|privatekey|refreshtoken|secret|secretaccesskey|securitytoken|session|sessionid|sessiontoken|sig|signature|signingkey|token|webhooksecret|xamzcredential|xamzsecuritytoken|xamzsignature|xapikey|xgoogcredential|xgoogsecuritytoken|xgoogsignature)$/u;
+const SENSITIVE_PARAM_SUFFIX =
+  /(?:accesskeyid|accesstoken|apikey|apisecret|authkey|authtoken|awssecretaccesskey|bearertoken|clientsecret|idtoken|oauthsecret|oauthsignature|oauthtoken|passwd|passphrase|password|privatekey|refreshtoken|secret|secretaccesskey|securitytoken|sessiontoken|signature|signingkey|token|webhooksecret)$/u;
 const MAX_JCS_DEPTH = 128;
 
 const SHA256_K = new Uint32Array([
@@ -273,7 +306,8 @@ const SHA256_K = new Uint32Array([
 
 /**
  * Serialize a JSON value according to RFC 8785 (JCS) with UTF-16 code-unit
- * key ordering, finite IEEE-754 numbers, and lone-surrogate rejection.
+ * key ordering, finite IEEE-754 numbers, sparse-array null normalization, and
+ * lone-surrogate rejection.
  */
 export function canonicalizeCosmoAuditumJson(value: unknown): string {
   return serializeJcs(value, new Set<object>(), 0);
@@ -296,442 +330,14 @@ export function buildSnapshotAuditumRecord(
   snapshot: SnapshotLike,
   options: CosmoauditionAuditumOptions = {},
 ): CosmoauditionAuditumSnapshotExport {
-  assertBoundedAuditumSnapshot(snapshot);
-
-  const sanitizer = new Sanitizer();
-  const createdAt = toUtcTimestamp(snapshot.generatedAt);
-  const acquisitionMode = snapshot.mode.trim();
-  const originMode = (snapshot.originMode ?? snapshot.mode).trim();
-  const isFixture = originMode === "fixture";
-  const withheldChannels = options.withheldChannels ?? {};
-  const masaLink = resolveMasaLinkage(options, sanitizer);
-
-  // Build channel definitions & source attribution
-  const sourceIds = uniqueStrings([
-    ...snapshot.sources.map((s) => s.sourceId),
-    ...snapshot.signals.map((s) => s.sourceId),
-  ]).sort(compareUtf16);
-  const healthBySourceId = new Map<string, SourceHealth>(
-    snapshot.sources.map((source) => [source.sourceId, source]),
-  );
-  const signalCountBySource = new Map<string, number>();
-  for (const signal of snapshot.signals) {
-    signalCountBySource.set(
-      signal.sourceId,
-      (signalCountBySource.get(signal.sourceId) ?? 0) + 1,
-    );
-  }
-
-  const sourceAttributions: AuditumJsonValue[] = sourceIds.map((sourceId) => {
-    const def = getSourceDefinition(sourceId);
-    const health = healthBySourceId.get(sourceId);
-    const safeProvider = sanitizePublicUri(
-      def?.endpoint ?? def?.endpointPattern,
-      sanitizer,
-    );
-    const entry: Record<string, AuditumJsonValue> = {
-      source_id: sourceId,
-      label: sanitizer.sanitizeText(def?.label ?? sourceId),
-      route: def?.route ?? "internal",
-      acquisition_mode: originMode,
-      fixture: isFixture,
-      status: health?.status ?? def?.status ?? "ready",
-      confidence: health?.confidence ?? "low",
-      license_note: sanitizer.sanitizeText(
-        def?.licenseNote ?? "Local runtime signal; no external license applies.",
-      ),
-      limitation: sanitizer.sanitizeText(
-        def?.limitation ?? "Bounded snapshot scope only.",
-      ),
-    };
-    if (safeProvider !== undefined) {
-      entry.provider_uri = safeProvider;
-    }
-    return entry;
-  });
-
-  const channelDefinitions: AuditumJsonValue[] = snapshot.signals.map((signal) => {
-    const catalogDef = getSignalDefinition(signal.id, signal.sourceId);
-    const withheldReason = withheldChannels[signal.id];
-    const channel: Record<string, AuditumJsonValue> = {
-      id: signal.id,
-      label: sanitizer.sanitizeText(signal.label),
-      layer: signal.layer,
-      unit: signal.unit,
-      source_id: signal.sourceId,
-      epistemic_status: signal.epistemicStatus ?? catalogDef?.epistemicStatus ?? "reported",
-      temporal_character:
-        signal.temporalCharacter ?? catalogDef?.temporalCharacter ?? "context",
-      signal_kind: signal.signalKind ?? catalogDef?.signalKind ?? "observation",
-      withheld: withheldReason !== undefined,
-    };
-    const sphere = signal.sphere ?? catalogDef?.sphere;
-    if (sphere !== undefined) {
-      channel.sphere = sphere;
-    }
-    return channel;
-  });
-
-  // Evaluate matching authored mappings so targets are also surfaced in encounter ext
-  const executedMappings: Array<{ mapping: SonicMapping; decision: ControlDecision }> = [];
-  for (const signal of snapshot.signals) {
-    for (const mapping of mappingCatalog) {
-      if (mapping.signalId !== signal.id) continue;
-      if (withheldChannels[signal.id] !== undefined) {
-        executedMappings.push({
-          mapping,
-          decision: {
-            mappingId: mapping.id,
-            signalId: signal.id,
-            layer: mapping.layer,
-            target: mapping.target,
-            status: "refused",
-            reason: "policy-refusal",
-            inputValue: null,
-            normalizedInput: null,
-            outputValue: null,
-            previousOutput: snapshot.previousOutputs?.[mapping.id] ?? null,
-            confidence: signal.confidence,
-            smoothingMs: mapping.smoothingMs,
-            epistemicNote: `${mapping.epistemicNote} Channel withheld: ${withheldChannels[signal.id]}.`,
-          },
-        });
-        continue;
-      }
-      const route = snapshot.mappingRoutes?.[mapping.id];
-      const previousOutput = snapshot.previousOutputs?.[mapping.id];
-      const decision = executeMapping(mapping, signal, {
-        now: createdAt,
-        mode: acquisitionMode,
-        ...(route === undefined ? {} : { enabled: route.enabled, amount: route.amount }),
-        ...(previousOutput === undefined || !Number.isFinite(previousOutput)
-          ? {}
-          : { previousOutput }),
-      });
-      executedMappings.push({ mapping, decision });
-    }
-  }
-
-  // 1. Encounter layer (privacy-respecting locality, non_audio media_absence)
-  const locality = resolveSituatedEnvironment(
-    snapshot.coordinates,
-    originMode,
-    options,
-    sanitizer,
-  );
-  const subject = clampText(
-    sanitizer.sanitizeText(
-      options.subject ??
-        `Cosmoaudition situated observation snapshot (${originMode}${locality.coarseRegion ? `, ${locality.coarseRegion}` : ""})`,
-    ),
-    2048,
-  );
-
-  const encounterExt: Record<string, AuditumJsonValue> = {
-    adapter_version: ADAPTER_VERSION,
-    record_kind: "situated_snapshot",
-    acquisition_mode: acquisitionMode,
-    origin_mode: originMode,
-    fixture: isFixture,
-    coordinates_policy: locality.policy,
-    sources: sourceAttributions,
-    channels: channelDefinitions,
-    modulation_targets: executedMappings.map(({ mapping }) => ({
-      mapping_id: mapping.id,
-      signal_id: mapping.signalId,
-      target: mapping.target,
-      curve: mapping.scale,
-      missing_data: mapping.missingData,
-    })),
-  };
-  if (masaLink !== undefined) {
-    encounterExt.masa_record = masaLink;
-  }
-
-  const encounterLayer: AuditumEncounterLayer = {
-    schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
-    kind: "encounter",
-    parent_ids: [],
-    created_at: createdAt,
-    occurred_at: createdAt,
-    subject,
-    media_absence: {
-      absence_kind: "non_audio",
-      subject: "situated_telemetry_snapshot",
-      attributed_to: COSMOAUDITION_AUDITUM_PROFILE_ID,
-      note: "Situated planetary/local telemetry snapshot; no acoustic waveform is embedded or claimed as heard.",
-    },
-    environment: locality.environment,
-    ext: {
-      [COSMOAUDITION_AUDITUM_PROFILE_ID]: encounterExt,
-    },
-  };
-  const encounterEntry = createLayerEntry(encounterLayer);
-
-  // 2. Signal Observation layer (direct sensor/telemetry readings + withheld/unavailable channels)
-  const signalEvents: AuditumTierEvent[] = [];
-  const withheldIds: string[] = [];
-  const unavailableIds: string[] = [];
-
-  for (const signal of snapshot.signals) {
-    const event = signalToTierEvent(
-      signal,
-      createdAt,
-      acquisitionMode,
-      originMode,
-      withheldChannels[signal.id],
-      sanitizer,
-    );
-    signalEvents.push(event);
-    if (event.value_status === "withheld") withheldIds.push(signal.id);
-    if (event.value_status === "unavailable") unavailableIds.push(signal.id);
-  }
-
-  // Surface explicitly withheld channels not already present in snapshot.signals
-  const seenSignalIds = new Set(snapshot.signals.map((s) => s.id));
-  for (const [channelId, reason] of Object.entries(withheldChannels).sort(([a], [b]) =>
-    compareUtf16(a, b),
-  )) {
-    if (seenSignalIds.has(channelId)) continue;
-    withheldIds.push(channelId);
-    signalEvents.push({
-      label: clampText(channelId, 1024),
-      start_utc: createdAt,
-      value_status: "withheld",
-      absence_reason: clampText(sanitizer.sanitizeText(reason) || "Channel withheld.", 1024),
-      confidence_kind: "not_provided",
-      basis: "undetermined",
-    });
-  }
-
-  // Surface sources declared in snapshot.sources that emitted no signals (e.g. error/blocked)
-  const absentSourceEvents: AuditumTierEvent[] = [];
-  for (const source of snapshot.sources) {
-    if ((signalCountBySource.get(source.sourceId) ?? 0) > 0) continue;
-    const isWithheld = source.status === "blocked" || source.status === "deferred";
-    const status: AuditumValueStatus = isWithheld ? "withheld" : "unavailable";
-    if (isWithheld) withheldIds.push(source.sourceId);
-    else unavailableIds.push(source.sourceId);
-    absentSourceEvents.push({
-      label: clampText(source.sourceId, 1024),
-      start_utc: source.fetchedAt ? toUtcTimestamp(source.fetchedAt, createdAt) : createdAt,
-      value_status: status,
-      absence_reason: clampText(
-        sanitizer.sanitizeText(
-          source.error ??
-            `Source ${source.sourceId} (${source.status}/${source.confidence}) produced no readings.`,
-        ),
-        1024,
-      ),
-      confidence_kind: "not_provided",
-      basis: "undetermined",
-    });
-  }
-
-  const signalTiers: AuditumTier[] = [
-    {
-      name: "situated_signals",
-      description: "Situated Cosmoaudition sensor and telemetry signal readings",
-      events: signalEvents,
-    },
-  ];
-  if (absentSourceEvents.length > 0) {
-    signalTiers.push({
-      name: "unavailable_sources",
-      description: "Declared sources that yielded no signal values in this snapshot",
-      events: absentSourceEvents,
-    });
-  }
-
-  const humanAttributed = options.humanListener !== undefined;
-  const signalListener: AuditumActor = humanAttributed
-    ? {
-        type: "human",
-        id: clampText(sanitizer.sanitizeText(options.humanListener!.id), 512),
-        ...(options.humanListener!.label === undefined
-          ? {}
-          : { label: clampText(sanitizer.sanitizeText(options.humanListener!.label), 256) }),
-      }
-    : {
-        type: "sensor",
-        id: "cosmoaudition:situated-signal-observer",
-        label: "Cosmoaudition Situated Signal Observer",
-      };
-
-  const signalLimits: string[] = [];
-  if (!humanAttributed) {
-    signalLimits.push(
-      "Automated sensor/telemetry observation; heard_allowed is false and no human listening is claimed.",
-    );
-  }
-  if (isFixture) {
-    signalLimits.push(
-      "Values originate from a local fixture rather than live provider telemetry.",
-    );
-  }
-  if (acquisitionMode === "archive") {
-    signalLimits.push("Replayed from archived observation data.");
-  }
-
-  const signalObsExt: Record<string, AuditumJsonValue> = {
-    observation_role: "situated_signals",
-    acquisition_mode: acquisitionMode,
-    origin_mode: originMode,
-    fixture: isFixture,
-    signal_count: snapshot.signals.length,
-    source_count: sourceIds.length,
-    withheld_channel_ids: uniqueStrings(withheldIds),
-    unavailable_channel_ids: uniqueStrings(unavailableIds),
-    channels: channelDefinitions,
-    sources: sourceAttributions,
-  };
-  if (masaLink !== undefined) {
-    signalObsExt.masa_record = masaLink;
-  }
-
-  const signalObsLayer: AuditumObservationLayer = {
-    schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
-    kind: "observation",
-    parent_ids: [encounterEntry.id],
-    created_at: createdAt,
-    listener: signalListener,
-    time_basis: "utc_iso",
-    apparatus: {
-      name: "Cosmoaudition Signal Observer",
-      version: ADAPTER_VERSION,
-      notes: `acquisition_mode=${acquisitionMode}; origin_mode=${originMode}`,
-    },
-    ...(options.humanListener?.listeningMode === undefined
-      ? {}
-      : {
-          listening_mode: clampText(
-            sanitizer.sanitizeText(options.humanListener.listeningMode),
-            128,
-          ),
-        }),
-    claim_permissions: {
-      heard_allowed: humanAttributed,
-      measured_allowed: true,
-      inferred_allowed: true,
-      interpreted_allowed: true,
-      speculative_allowed: true,
-    },
-    tiers: signalTiers,
-    ...(signalLimits.length > 0 ? { limits: signalLimits } : {}),
-    ext: {
-      [COSMOAUDITION_AUDITUM_PROFILE_ID]: signalObsExt,
-    },
-  };
-  const signalObsEntry = createLayerEntry(signalObsLayer);
-
-  // 3. Authored Modulation Observation layer (derived/interpreted control decisions)
-  let modulationEntry: AuditumLayerEntry<AuditumObservationLayer> | undefined;
-  if (executedMappings.length > 0) {
-    const modulationEvents: AuditumTierEvent[] = executedMappings.map(
-      ({ mapping, decision }) =>
-        modulationDecisionToTierEvent(decision, mapping, createdAt, sanitizer),
-    );
-    const executableCount = executedMappings.filter(({ decision }) =>
-      isExecutableControlDecision(decision),
-    ).length;
-    const absenceCount = executedMappings.length - executableCount;
-
-    const modExt: Record<string, AuditumJsonValue> = {
-      observation_role: "authored_modulation",
-      completion_semantics: "scheduled-not-heard",
-      acquisition_mode: acquisitionMode,
-      origin_mode: originMode,
-      executable_count: executableCount,
-      absence_count: absenceCount,
-      modulation_targets: executedMappings.map(({ mapping, decision }) => ({
-        mapping_id: mapping.id,
-        signal_id: mapping.signalId,
-        target: mapping.target,
-        status: decision.status,
-        reason: decision.reason,
-        curve: mapping.scale,
-        smoothing_ms: mapping.smoothingMs,
-        missing_data: mapping.missingData,
-      })),
-    };
-    if (masaLink !== undefined) {
-      modExt.masa_record = masaLink;
-    }
-
-    const modulationLayer: AuditumObservationLayer = {
-      schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
-      kind: "observation",
-      parent_ids: [signalObsEntry.id],
-      created_at: createdAt,
-      listener: {
-        type: "model",
-        id: "cosmoaudition:modulation-mapper",
-        label: "Cosmoaudition Authored Modulation Engine",
-      },
-      time_basis: "utc_iso",
-      apparatus: {
-        name: "@cosmoaudition/core.executeMapping",
-        version: ADAPTER_VERSION,
-        notes: "Authored signal-to-modulation projection; scheduled control values only.",
-      },
-      claim_permissions: {
-        heard_allowed: false,
-        measured_allowed: false,
-        inferred_allowed: true,
-        interpreted_allowed: true,
-        speculative_allowed: false,
-      },
-      tiers: [
-        {
-          name: "modulation_targets",
-          description:
-            "Authored modulation decisions and explicit absences derived from situated signals",
-          events: modulationEvents,
-        },
-      ],
-      limits: [
-        "Authored sonification mapping is an interpreted/inferred relation, not a direct physical measurement or the source's voice.",
-        "Control outputs represent scheduled modulation values only (heard_allowed: false).",
-      ],
-      ext: {
-        [COSMOAUDITION_AUDITUM_PROFILE_ID]: modExt,
-      },
-    };
-    modulationEntry = createLayerEntry(modulationLayer);
-  }
-
-  const layers: AuditumLayerEntry[] = [
-    encounterEntry,
-    signalObsEntry,
-    ...(modulationEntry === undefined ? [] : [modulationEntry]),
-  ];
-  const headIds: AuditumSha256Ref[] = [
-    modulationEntry === undefined ? signalObsEntry.id : modulationEntry.id,
-  ];
-  const logicalIds: string[] = [];
-  if (masaLink !== undefined && typeof masaLink.record_id === "string") {
-    logicalIds.push(masaLink.record_id);
-  }
-
-  return {
-    profile: COSMOAUDITION_AUDITUM_PROFILE_ID,
-    generatedAt: createdAt,
-    acquisitionMode,
-    originMode,
-    genesisId: encounterEntry.id,
-    headIds,
-    encounter: encounterEntry,
-    signalObservation: signalObsEntry,
-    ...(modulationEntry === undefined ? {} : { modulationObservation: modulationEntry }),
-    layers,
-    logicalIds,
-    redactedCount: sanitizer.redactions,
-  };
+  return buildAuditumExport(snapshot, options);
 }
 
 /**
  * Convert a `cosmo/modulation/v0.2` ModulationFrame directly into schema-valid
- * `auditum.layer/1` payloads under `org.sonicfieldlabs.cosmoaudition/1`.
+ * `auditum.layer/1` payloads under `org.sonicfieldlabs.cosmoaudition/1`,
+ * preserving recorded `frame.controls` and `frame.absences` verbatim rather
+ * than recomputing mapping decisions from signals.
  */
 export function buildModulationFrameAuditumRecord(
   frame: ModulationFrame,
@@ -784,7 +390,11 @@ export function buildModulationFrameAuditumRecord(
       : {}),
   };
 
-  const exported = buildSnapshotAuditumRecord(snapshot, mergedOptions);
+  const exported = buildAuditumExport(snapshot, mergedOptions, {
+    recordedControls: frame.controls,
+    recordedAttribution: frame.attribution,
+    frameId: frame.frameId,
+  });
   const frameLogicalIds = uniqueStrings([
     ...exported.logicalIds,
     ...(isSafeLogicalId(frame.frameId) ? [frame.frameId] : []),
@@ -795,10 +405,439 @@ export function buildModulationFrameAuditumRecord(
   };
 }
 
+function buildAuditumExport(
+  snapshot: SnapshotLike,
+  options: CosmoauditionAuditumOptions,
+  frameContext?: {
+    recordedControls: readonly ModulationControlView[];
+    recordedAttribution: readonly ModulationAttribution[];
+    frameId: string;
+  },
+): CosmoauditionAuditumSnapshotExport {
+  assertBoundedAuditumSnapshot(snapshot);
+
+  const sanitizer = new Sanitizer();
+  const createdAt = toUtcTimestamp(snapshot.generatedAt);
+  const acquisitionMode = snapshot.mode.trim();
+  const originMode = (snapshot.originMode ?? snapshot.mode).trim();
+  const isFixture = originMode === "fixture";
+  const withheldChannels = options.withheldChannels ?? {};
+  const masaLink = resolveMasaLinkage(options, sanitizer);
+
+  const sourceIds = uniqueStrings([
+    ...snapshot.sources.map((s) => s.sourceId),
+    ...snapshot.signals.map((s) => s.sourceId),
+    ...(frameContext?.recordedAttribution.map((a) => a.sourceId) ?? []),
+  ]).sort(compareUtf16);
+  const healthBySourceId = new Map<string, SourceHealth>(
+    snapshot.sources.map((source) => [source.sourceId, source]),
+  );
+  const attributionBySourceId = new Map<string, ModulationAttribution>(
+    (frameContext?.recordedAttribution ?? []).map((entry) => [entry.sourceId, entry]),
+  );
+  const signalCountBySource = new Map<string, number>();
+  for (const signal of snapshot.signals) {
+    signalCountBySource.set(
+      signal.sourceId,
+      (signalCountBySource.get(signal.sourceId) ?? 0) + 1,
+    );
+  }
+
+  const sourceAttributions: AuditumJsonValue[] = sourceIds.map((sourceId) => {
+    const def = getSourceDefinition(sourceId);
+    const health = healthBySourceId.get(sourceId);
+    const frameAttr = attributionBySourceId.get(sourceId);
+    const safeProvider = sanitizePublicUri(
+      frameAttr?.provider ?? def?.endpoint ?? def?.endpointPattern,
+      sanitizer,
+    );
+    const entry: Record<string, AuditumJsonValue> = {
+      source_id: sourceId,
+      label: sanitizer.sanitizeText(frameAttr?.label ?? def?.label ?? sourceId),
+      route: def?.route ?? "internal",
+      acquisition_mode: frameAttr?.originalAcquisitionMode ?? originMode,
+      fixture: (frameAttr?.originalAcquisitionMode ?? originMode) === "fixture",
+      status: health?.status ?? def?.status ?? "ready",
+      confidence: health?.confidence ?? "low",
+      license_note: sanitizer.sanitizeText(
+        frameAttr?.licenseNote ??
+          def?.licenseNote ??
+          "Local runtime signal; no external license applies.",
+      ),
+      limitation: sanitizer.sanitizeText(
+        frameAttr?.limitation ?? def?.limitation ?? "Bounded snapshot scope only.",
+      ),
+    };
+    if (safeProvider !== undefined) {
+      entry.provider_uri = safeProvider;
+    }
+    return entry;
+  });
+
+  const channelDefinitions: AuditumJsonValue[] = snapshot.signals.map((signal) => {
+    const catalogDef = getSignalDefinition(signal.id, signal.sourceId);
+    const withheldReason = withheldChannels[signal.id];
+    const channel: Record<string, AuditumJsonValue> = {
+      id: signal.id,
+      label: sanitizer.sanitizeText(signal.label),
+      layer: signal.layer,
+      unit: sanitizer.sanitizeText(signal.unit),
+      source_id: signal.sourceId,
+      epistemic_status: signal.epistemicStatus ?? catalogDef?.epistemicStatus ?? "reported",
+      temporal_character:
+        signal.temporalCharacter ?? catalogDef?.temporalCharacter ?? "context",
+      signal_kind: signal.signalKind ?? catalogDef?.signalKind ?? "observation",
+      withheld: withheldReason !== undefined,
+    };
+    const sphere = signal.sphere ?? catalogDef?.sphere;
+    if (sphere !== undefined) {
+      channel.sphere = sphere;
+    }
+    return channel;
+  });
+
+  // Preserve recorded ModulationFrame controls verbatim when supplied; otherwise
+  // compute decisions from snapshot signals and mappingRoutes.
+  const modulationEntries: NormalizedModulationEntry[] =
+    frameContext !== undefined
+      ? frameContext.recordedControls.map((control) =>
+          normalizeRecordedControl(control, withheldChannels),
+        )
+      : computeSnapshotModulationEntries(
+          snapshot,
+          createdAt,
+          acquisitionMode,
+          withheldChannels,
+        );
+
+  // 1. Encounter layer (privacy-respecting locality, non_audio media_absence)
+  const locality = resolveSituatedEnvironment(
+    snapshot.coordinates,
+    originMode,
+    options,
+    sanitizer,
+  );
+  const subject = clampText(
+    sanitizer.sanitizeText(
+      options.subject ??
+        `Cosmoaudition situated observation snapshot (${originMode}${locality.coarseRegion ? `, ${locality.coarseRegion}` : ""})`,
+    ),
+    2048,
+  );
+
+  const encounterExt: Record<string, AuditumJsonValue> = {
+    adapter_version: ADAPTER_VERSION,
+    record_kind: frameContext !== undefined ? "modulation_frame" : "situated_snapshot",
+    ...(frameContext === undefined ? {} : { frame_id: sanitizer.sanitizeText(frameContext.frameId) }),
+    acquisition_mode: acquisitionMode,
+    origin_mode: originMode,
+    fixture: isFixture,
+    coordinates_policy: locality.policy,
+    sources: sourceAttributions,
+    channels: channelDefinitions,
+    modulation_targets: modulationEntries.map((entry) => ({
+      mapping_id: entry.mappingId,
+      signal_id: entry.signalId,
+      target: entry.target,
+      curve: entry.curve,
+      missing_data: entry.missingData,
+    })),
+  };
+  if (masaLink !== undefined) {
+    encounterExt.masa_record = masaLink;
+  }
+
+  const encounterLayer: AuditumEncounterLayer = {
+    schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
+    kind: "encounter",
+    parent_ids: [],
+    created_at: createdAt,
+    occurred_at: createdAt,
+    subject,
+    media_absence: {
+      absence_kind: "non_audio",
+      subject: "situated_telemetry_snapshot",
+      attributed_to: COSMOAUDITION_AUDITUM_PROFILE_ID,
+      note: "Situated planetary and local telemetry snapshot; no acoustic waveform is embedded or claimed as heard.",
+    },
+    environment: locality.environment,
+    ext: {
+      [COSMOAUDITION_AUDITUM_PROFILE_ID]: encounterExt,
+    },
+  };
+  const encounterEntry = createLayerEntry(encounterLayer);
+
+  // 2. Signal Observation layer (direct sensor/telemetry readings + withheld/unavailable channels)
+  const humanAttributed = options.humanListener !== undefined;
+  const signalClaimPermissions: AuditumClaimPermissions = {
+    heard_allowed: humanAttributed,
+    measured_allowed: true,
+    inferred_allowed: true,
+    interpreted_allowed: true,
+    speculative_allowed: true,
+  };
+
+  const signalEvents: AuditumTierEvent[] = [];
+  const withheldIds: string[] = [];
+  const unavailableIds: string[] = [];
+
+  for (const signal of snapshot.signals) {
+    const event = signalToTierEvent(
+      signal,
+      createdAt,
+      acquisitionMode,
+      originMode,
+      withheldChannels[signal.id],
+      signalClaimPermissions,
+      sanitizer,
+    );
+    signalEvents.push(event);
+    if (event.value_status === "withheld") withheldIds.push(signal.id);
+    if (event.value_status === "unavailable") unavailableIds.push(signal.id);
+  }
+
+  // Surface explicitly withheld channels not already present in snapshot.signals
+  const seenSignalIds = new Set(snapshot.signals.map((s) => s.id));
+  for (const [channelId, reason] of Object.entries(withheldChannels).sort(([a], [b]) =>
+    compareUtf16(a, b),
+  )) {
+    if (seenSignalIds.has(channelId)) continue;
+    withheldIds.push(channelId);
+    signalEvents.push({
+      label: clampText(channelId, 1024),
+      start_utc: createdAt,
+      value_status: "withheld",
+      absence_reason: clampText(sanitizer.sanitizeText(reason) || "Channel withheld.", 1024),
+      confidence_kind: "not_provided",
+      basis: "undetermined",
+    });
+  }
+
+  // Surface sources declared in snapshot.sources that emitted no signals (e.g. error/blocked)
+  const absentSourceEvents: AuditumTierEvent[] = [];
+  for (const source of snapshot.sources) {
+    if ((signalCountBySource.get(source.sourceId) ?? 0) > 0) continue;
+    const isWithheld = source.status === "blocked" || source.status === "deferred";
+    const status: AuditumValueStatus = isWithheld ? "withheld" : "unavailable";
+    if (isWithheld) withheldIds.push(source.sourceId);
+    else unavailableIds.push(source.sourceId);
+    absentSourceEvents.push({
+      label: clampText(source.sourceId, 1024),
+      start_utc: source.fetchedAt ? toUtcTimestamp(source.fetchedAt, createdAt) : createdAt,
+      value_status: status,
+      absence_reason: clampText(
+        sanitizer.sanitizeText(
+          source.error ??
+            `Source ${source.sourceId} (${source.status}, ${source.confidence}) produced no readings.`,
+        ),
+        1024,
+      ),
+      confidence_kind: "not_provided",
+      basis: "undetermined",
+    });
+  }
+
+  const signalTiers: AuditumTier[] = [
+    {
+      name: "situated_signals",
+      description: "Situated Cosmoaudition sensor and telemetry signal readings",
+      events: signalEvents,
+    },
+  ];
+  if (absentSourceEvents.length > 0) {
+    signalTiers.push({
+      name: "unavailable_sources",
+      description: "Declared sources that yielded no signal values in this snapshot",
+      events: absentSourceEvents,
+    });
+  }
+
+  const signalListener: AuditumActor = humanAttributed
+    ? {
+        type: "human",
+        id: clampText(sanitizer.sanitizeText(options.humanListener!.id), 512),
+        ...(options.humanListener!.label === undefined
+          ? {}
+          : { label: clampText(sanitizer.sanitizeText(options.humanListener!.label), 256) }),
+      }
+    : {
+        type: "sensor",
+        id: "cosmoaudition:situated-signal-observer",
+        label: "Cosmoaudition Situated Signal Observer",
+      };
+
+  const signalLimits: string[] = [];
+  if (!humanAttributed) {
+    signalLimits.push(
+      "Automated sensor and telemetry observation; heard_allowed is false and no human listening is claimed.",
+    );
+  }
+  if (isFixture) {
+    signalLimits.push(
+      "Values originate from a local fixture rather than live provider telemetry.",
+    );
+  }
+  if (acquisitionMode === "archive") {
+    signalLimits.push("Replayed from archived observation data.");
+  }
+
+  const signalObsExt: Record<string, AuditumJsonValue> = {
+    observation_role: "situated_signals",
+    acquisition_mode: acquisitionMode,
+    origin_mode: originMode,
+    fixture: isFixture,
+    signal_count: snapshot.signals.length,
+    source_count: sourceIds.length,
+    withheld_channel_ids: uniqueStrings(withheldIds),
+    unavailable_channel_ids: uniqueStrings(unavailableIds),
+    channels: channelDefinitions,
+    sources: sourceAttributions,
+  };
+  if (masaLink !== undefined) {
+    signalObsExt.masa_record = masaLink;
+  }
+
+  const signalObsLayer: AuditumObservationLayer = {
+    schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
+    kind: "observation",
+    parent_ids: [encounterEntry.id],
+    created_at: createdAt,
+    listener: signalListener,
+    time_basis: "utc_iso",
+    apparatus: {
+      name: "Cosmoaudition Signal Observer",
+      version: ADAPTER_VERSION,
+      notes: `acquisition_mode=${acquisitionMode}; origin_mode=${originMode}`,
+    },
+    ...(options.humanListener?.listeningMode === undefined
+      ? {}
+      : {
+          listening_mode: clampText(
+            sanitizer.sanitizeText(options.humanListener.listeningMode),
+            128,
+          ),
+        }),
+    claim_permissions: signalClaimPermissions,
+    tiers: signalTiers,
+    ...(signalLimits.length > 0 ? { limits: signalLimits } : {}),
+    ext: {
+      [COSMOAUDITION_AUDITUM_PROFILE_ID]: signalObsExt,
+    },
+  };
+  const signalObsEntry = createLayerEntry(signalObsLayer);
+
+  // 3. Authored Modulation Observation layer (derived/interpreted control decisions)
+  let modulationEntry: AuditumLayerEntry<AuditumObservationLayer> | undefined;
+  if (modulationEntries.length > 0) {
+    const modulationClaimPermissions: AuditumClaimPermissions = {
+      heard_allowed: false,
+      measured_allowed: false,
+      inferred_allowed: true,
+      interpreted_allowed: true,
+      speculative_allowed: false,
+    };
+
+    const modulationEvents: AuditumTierEvent[] = modulationEntries.map((entry) =>
+      modulationEntryToTierEvent(entry, createdAt, modulationClaimPermissions, sanitizer),
+    );
+    const executableCount = modulationEntries.filter(isNormalizedExecutable).length;
+    const absenceCount = modulationEntries.length - executableCount;
+
+    const modExt: Record<string, AuditumJsonValue> = {
+      observation_role: "authored_modulation",
+      completion_semantics: "scheduled-not-heard",
+      recorded_controls_preserved: frameContext !== undefined,
+      acquisition_mode: acquisitionMode,
+      origin_mode: originMode,
+      executable_count: executableCount,
+      absence_count: absenceCount,
+      modulation_targets: modulationEntries.map((entry) => ({
+        mapping_id: entry.mappingId,
+        signal_id: entry.signalId,
+        target: entry.target,
+        status: entry.status,
+        reason: entry.reason,
+        mapping_amount: entry.mappingAmount,
+        curve: entry.curve,
+        smoothing_ms: entry.smoothingMs,
+        missing_data: entry.missingData,
+      })),
+    };
+    if (masaLink !== undefined) {
+      modExt.masa_record = masaLink;
+    }
+
+    const modulationLayer: AuditumObservationLayer = {
+      schema: COSMOAUDITION_AUDITUM_LAYER_SCHEMA,
+      kind: "observation",
+      parent_ids: [signalObsEntry.id],
+      created_at: createdAt,
+      listener: {
+        type: "model",
+        id: "cosmoaudition:modulation-mapper",
+        label: "Cosmoaudition Authored Modulation Engine",
+      },
+      time_basis: "utc_iso",
+      apparatus: {
+        name: "@cosmoaudition/core.executeMapping",
+        version: ADAPTER_VERSION,
+        notes: "Authored signal-to-modulation projection; scheduled control values only.",
+      },
+      claim_permissions: modulationClaimPermissions,
+      tiers: [
+        {
+          name: "modulation_targets",
+          description:
+            "Authored modulation decisions and explicit absences derived from situated signals",
+          events: modulationEvents,
+        },
+      ],
+      limits: [
+        "Authored sonification mapping is an interpreted or inferred relation, not a direct physical measurement or the source's voice.",
+        "Control outputs represent scheduled modulation values only (heard_allowed: false).",
+      ],
+      ext: {
+        [COSMOAUDITION_AUDITUM_PROFILE_ID]: modExt,
+      },
+    };
+    modulationEntry = createLayerEntry(modulationLayer);
+  }
+
+  const layers: AuditumLayerEntry[] = [
+    encounterEntry,
+    signalObsEntry,
+    ...(modulationEntry === undefined ? [] : [modulationEntry]),
+  ];
+  const headIds: AuditumSha256Ref[] = [
+    modulationEntry === undefined ? signalObsEntry.id : modulationEntry.id,
+  ];
+  const logicalIds: string[] = [];
+  if (masaLink !== undefined && typeof masaLink.record_id === "string") {
+    logicalIds.push(masaLink.record_id);
+  }
+
+  return {
+    profile: COSMOAUDITION_AUDITUM_PROFILE_ID,
+    profiles: [COSMOAUDITION_AUDITUM_PROFILE_ID],
+    generatedAt: createdAt,
+    acquisitionMode,
+    originMode,
+    genesisId: encounterEntry.id,
+    headIds,
+    encounter: encounterEntry,
+    signalObservation: signalObsEntry,
+    ...(modulationEntry === undefined ? {} : { modulationObservation: modulationEntry }),
+    layers,
+    media: [],
+    logicalIds,
+    redactedCount: sanitizer.redactions,
+  };
+}
+
 /**
  * Compose one or more Cosmoaudition snapshots, modulation frames, or exported
  * Auditum records into a schema-valid `auditum.collection/1` (`constellation`
- * or `corpus`) document.
+ * or `corpus`) document, enforcing `auditum.collection/1` reference semantics.
  */
 export function buildCosmoauditionAuditumCollection(
   inputs: readonly (
@@ -826,6 +865,7 @@ export function buildCosmoauditionAuditumCollection(
   const sanitizer = new Sanitizer();
   const collectionKind: AuditumCollectionKind =
     options.collectionKind ?? "constellation";
+  const missingMemberPolicy = options.missingMemberPolicy ?? "surface_absence";
   const createdAt = toUtcTimestamp(
     options.createdAt ?? exports[0]?.generatedAt ?? new Date().toISOString(),
   );
@@ -898,7 +938,7 @@ export function buildCosmoauditionAuditumCollection(
     }),
   );
 
-  return {
+  const collection: AuditumCollection = {
     schema: COSMOAUDITION_AUDITUM_COLLECTION_SCHEMA,
     collection_id: clampText(
       sanitizer.sanitizeText(
@@ -908,7 +948,7 @@ export function buildCosmoauditionAuditumCollection(
       256,
     ),
     collection_kind: collectionKind,
-    missing_member_policy: options.missingMemberPolicy ?? "surface_absence",
+    missing_member_policy: missingMemberPolicy,
     title: clampText(
       sanitizer.sanitizeText(
         options.title ??
@@ -935,6 +975,200 @@ export function buildCosmoauditionAuditumCollection(
       },
     },
   };
+
+  assertValidCollectionSemantics(collection);
+  return collection;
+}
+
+function assertValidCollectionSemantics(collection: AuditumCollection): void {
+  const policy = collection.missing_member_policy;
+  const memberIds = new Set<AuditumSha256Ref>();
+  const memberMeta = new Map<
+    AuditumSha256Ref,
+    { status: NonNullable<AuditumCollectionMember["status"]>; reason: string | undefined }
+  >();
+
+  for (const member of collection.members) {
+    if (!SHA256_REF_PATTERN.test(member.genesis_id)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid member genesis_id ${member.genesis_id}.`,
+      );
+    }
+    const status = member.status ?? "present";
+    const prior = memberMeta.get(member.genesis_id);
+    if (prior !== undefined) {
+      if (prior.status !== status) {
+        throw new MasaSnapshotInputError(
+          `COSMO_AUDITUM_COLLECTION_CONFLICT: Member ${member.genesis_id} declares conflicting statuses.`,
+        );
+      }
+      if (prior.reason !== member.absence_reason) {
+        throw new MasaSnapshotInputError(
+          `COSMO_AUDITUM_COLLECTION_CONFLICT: Member ${member.genesis_id} declares conflicting absence reasons.`,
+        );
+      }
+    }
+    if (policy === "fail_closed" && status !== "present") {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_FAIL_CLOSED: Member ${member.genesis_id} is ${status} under fail_closed policy.`,
+      );
+    }
+    if (status !== "present") {
+      if (typeof member.absence_reason !== "string" || member.absence_reason.trim().length === 0) {
+        throw new MasaSnapshotInputError(
+          `COSMO_AUDITUM_COLLECTION_ABSENCE_REASON: Non-present member ${member.genesis_id} requires absence_reason.`,
+        );
+      }
+    } else if (!member.head_ids || member.head_ids.length === 0) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_HEADS: Present member ${member.genesis_id} requires head_ids.`,
+      );
+    }
+    memberMeta.set(member.genesis_id, { status, reason: member.absence_reason });
+    memberIds.add(member.genesis_id);
+  }
+
+  for (const tie of collection.ties ?? []) {
+    if (!memberIds.has(tie.from_genesis_id) || !memberIds.has(tie.to_genesis_id)) {
+      throw new MasaSnapshotInputError(
+        "COSMO_AUDITUM_COLLECTION_UNDECLARED_TIE: Collection tie references an undeclared member.",
+      );
+    }
+    if (
+      tie.from_time_range_ms !== undefined &&
+      (!Number.isFinite(tie.from_time_range_ms[0]) ||
+        !Number.isFinite(tie.from_time_range_ms[1]) ||
+        tie.from_time_range_ms[0] < 0 ||
+        tie.from_time_range_ms[0] > tie.from_time_range_ms[1])
+    ) {
+      throw new MasaSnapshotInputError(
+        "COSMO_AUDITUM_COLLECTION_TIE_RANGE: Collection tie has reversed from_time_range_ms.",
+      );
+    }
+    if (
+      tie.to_time_range_ms !== undefined &&
+      (!Number.isFinite(tie.to_time_range_ms[0]) ||
+        !Number.isFinite(tie.to_time_range_ms[1]) ||
+        tie.to_time_range_ms[0] < 0 ||
+        tie.to_time_range_ms[0] > tie.to_time_range_ms[1])
+    ) {
+      throw new MasaSnapshotInputError(
+        "COSMO_AUDITUM_COLLECTION_TIE_RANGE: Collection tie has reversed to_time_range_ms.",
+      );
+    }
+  }
+}
+
+function normalizeRecordedControl(
+  control: ModulationControlView,
+  withheldChannels: Readonly<Record<string, string>>,
+): NormalizedModulationEntry {
+  const withheldReason = withheldChannels[control.signalId];
+  if (withheldReason !== undefined) {
+    return {
+      mappingId: control.mappingId,
+      signalId: control.signalId,
+      target: control.target,
+      status: "refused",
+      reason: "policy-refusal",
+      outputValue: null,
+      normalizedInput: null,
+      rawNormalizedInput: null,
+      mappingAmount: control.mappingAmount,
+      curve: control.curve,
+      smoothingMs: control.smoothingMs,
+      missingData: control.missingData,
+      epistemicNote: `${control.epistemicNote} Channel withheld: ${withheldReason}.`,
+    };
+  }
+  return {
+    mappingId: control.mappingId,
+    signalId: control.signalId,
+    target: control.target,
+    status: control.status,
+    reason: control.reason,
+    outputValue: control.outputValue,
+    normalizedInput: control.normalizedInput,
+    rawNormalizedInput: control.rawNormalizedInput,
+    mappingAmount: control.mappingAmount,
+    curve: control.curve,
+    smoothingMs: control.smoothingMs,
+    missingData: control.missingData,
+    epistemicNote: control.epistemicNote,
+  };
+}
+
+function computeSnapshotModulationEntries(
+  snapshot: SnapshotLike,
+  createdAt: string,
+  acquisitionMode: string,
+  withheldChannels: Readonly<Record<string, string>>,
+): NormalizedModulationEntry[] {
+  const entries: NormalizedModulationEntry[] = [];
+  for (const signal of snapshot.signals) {
+    for (const mapping of mappingCatalog) {
+      if (mapping.signalId !== signal.id) continue;
+      if (withheldChannels[signal.id] !== undefined) {
+        entries.push({
+          mappingId: mapping.id,
+          signalId: signal.id,
+          target: mapping.target,
+          status: "refused",
+          reason: "policy-refusal",
+          outputValue: null,
+          normalizedInput: null,
+          rawNormalizedInput: null,
+          mappingAmount: snapshot.mappingRoutes?.[mapping.id]?.amount ?? 1,
+          curve: mapping.scale,
+          smoothingMs: mapping.smoothingMs,
+          missingData: mapping.missingData,
+          epistemicNote: `${mapping.epistemicNote} Channel withheld: ${withheldChannels[signal.id]}.`,
+        });
+        continue;
+      }
+      const route = snapshot.mappingRoutes?.[mapping.id];
+      const previousOutput = snapshot.previousOutputs?.[mapping.id];
+      const decision = executeMapping(mapping, signal, {
+        now: createdAt,
+        mode: acquisitionMode,
+        ...(route === undefined ? {} : { enabled: route.enabled, amount: route.amount }),
+        ...(previousOutput === undefined || !Number.isFinite(previousOutput)
+          ? {}
+          : { previousOutput }),
+      });
+      entries.push({
+        mappingId: mapping.id,
+        signalId: signal.id,
+        target: mapping.target,
+        status: decision.status,
+        reason: decision.reason,
+        outputValue: isExecutableControlDecision(decision) ? decision.outputValue : null,
+        normalizedInput: decision.normalizedInput,
+        rawNormalizedInput: decision.rawNormalizedInput ?? decision.normalizedInput,
+        mappingAmount: decision.mappingAmount ?? 1,
+        curve: mapping.scale,
+        smoothingMs: mapping.smoothingMs,
+        missingData: mapping.missingData,
+        epistemicNote: decision.epistemicNote,
+      });
+    }
+  }
+  return entries;
+}
+
+function isNormalizedExecutable(
+  entry: NormalizedModulationEntry,
+): entry is NormalizedModulationEntry & {
+  status: "applied" | "held" | "uncertainty";
+  outputValue: number;
+} {
+  return (
+    (entry.status === "applied" ||
+      entry.status === "held" ||
+      entry.status === "uncertainty") &&
+    entry.outputValue !== null &&
+    Number.isFinite(entry.outputValue)
+  );
 }
 
 function signalToTierEvent(
@@ -943,6 +1177,7 @@ function signalToTierEvent(
   acquisitionMode: string,
   originMode: string,
   withheldReason: string | undefined,
+  claimPermissions: AuditumClaimPermissions,
   sanitizer: Sanitizer,
 ): AuditumTierEvent {
   const catalogDef = getSignalDefinition(signal.id, signal.sourceId);
@@ -964,6 +1199,25 @@ function signalToTierEvent(
     endUtc !== undefined && Date.parse(endUtc) >= Date.parse(startUtc)
       ? endUtc
       : undefined;
+  const safeUnit = sanitizer.sanitizeText(signal.unit);
+
+  // Withheld channels suppress raw readings, signal notes, and error prose completely.
+  if (withheldReason !== undefined) {
+    return {
+      label: clampText(signal.id, 1024),
+      start_utc: startUtc,
+      ...(validEndUtc === undefined ? {} : { end_utc: validEndUtc }),
+      value_status: "withheld",
+      ...(safeUnit.length > 0 ? { unit: clampText(safeUnit, 64) } : {}),
+      absence_reason: clampText(
+        sanitizer.sanitizeText(withheldReason) || "Sensor channel withheld by policy.",
+        1024,
+      ),
+      confidence_kind: "not_provided",
+      basis: "undetermined",
+      notes: clampText(`source:${signal.sourceId}; layer:${signal.layer}`, 4096),
+    };
+  }
 
   const freshness = evaluateSignalFreshness(signal, {
     now: generatedAt,
@@ -977,7 +1231,11 @@ function signalToTierEvent(
   if (acquisitionMode === "archive") {
     uncertaintyParts.push("Archived replay");
   }
-  if (signal.confidence === "low" || signal.confidence === "stale" || signal.confidence === "error") {
+  if (
+    signal.confidence === "low" ||
+    signal.confidence === "stale" ||
+    signal.confidence === "error"
+  ) {
     uncertaintyParts.push(`confidence:${signal.confidence}`);
   }
   if (freshness.status !== "current") {
@@ -985,26 +1243,6 @@ function signalToTierEvent(
   }
   if (signal.notes !== undefined && signal.notes.trim().length > 0) {
     uncertaintyParts.push(sanitizer.sanitizeText(signal.notes));
-  }
-
-  if (withheldReason !== undefined) {
-    return {
-      label: clampText(signal.id, 1024),
-      start_utc: startUtc,
-      ...(validEndUtc === undefined ? {} : { end_utc: validEndUtc }),
-      value_status: "withheld",
-      ...(signal.unit.trim().length > 0 ? { unit: clampText(signal.unit, 64) } : {}),
-      absence_reason: clampText(
-        sanitizer.sanitizeText(withheldReason) || "Sensor channel withheld by policy.",
-        1024,
-      ),
-      confidence_kind: "not_provided",
-      ...(uncertaintyParts.length > 0
-        ? { uncertainty: clampText(uncertaintyParts.join("; "), 1024) }
-        : {}),
-      basis: "undetermined",
-      notes: clampText(`source:${signal.sourceId}; layer:${signal.layer}`, 4096),
-    };
   }
 
   if (signal.confidence === "error" || signal.value === null) {
@@ -1018,8 +1256,8 @@ function signalToTierEvent(
       start_utc: startUtc,
       ...(validEndUtc === undefined ? {} : { end_utc: validEndUtc }),
       value_status: "unavailable",
-      ...(signal.unit.trim().length > 0 ? { unit: clampText(signal.unit, 64) } : {}),
-      absence_reason: clampText(sanitizer.sanitizeText(reason), 1024),
+      ...(safeUnit.length > 0 ? { unit: clampText(safeUnit, 64) } : {}),
+      absence_reason: clampText(sanitizer.sanitizeText(reason) || "Channel unavailable.", 1024),
       confidence_kind: "not_provided",
       ...(uncertaintyParts.length > 0
         ? { uncertainty: clampText(uncertaintyParts.join("; "), 1024) }
@@ -1029,7 +1267,15 @@ function signalToTierEvent(
     };
   }
 
-  const basis = mapSignalBasis(epistemicStatus, temporalCharacter, signalKind);
+  const basis = enforceClaimPermissionsBasis(
+    mapSignalBasis(
+      epistemicStatus,
+      temporalCharacter,
+      signalKind,
+      claimPermissions.heard_allowed !== false,
+    ),
+    claimPermissions,
+  );
 
   return {
     label: clampText(signal.id, 1024),
@@ -1037,7 +1283,7 @@ function signalToTierEvent(
     ...(validEndUtc === undefined ? {} : { end_utc: validEndUtc }),
     value: Object.is(signal.value, -0) ? 0 : signal.value,
     value_status: "known",
-    ...(signal.unit.trim().length > 0 ? { unit: clampText(signal.unit, 64) } : {}),
+    ...(safeUnit.length > 0 ? { unit: clampText(safeUnit, 64) } : {}),
     confidence_kind: "not_provided",
     ...(uncertaintyParts.length > 0
       ? { uncertainty: clampText(uncertaintyParts.join("; "), 1024) }
@@ -1050,28 +1296,29 @@ function signalToTierEvent(
   };
 }
 
-function modulationDecisionToTierEvent(
-  decision: ControlDecision,
-  mapping: SonicMapping,
+function modulationEntryToTierEvent(
+  entry: NormalizedModulationEntry,
   generatedAt: string,
+  claimPermissions: AuditumClaimPermissions,
   sanitizer: Sanitizer,
 ): AuditumTierEvent {
   const baseNotes = clampText(
-    `mapping:${mapping.id}; signal:${mapping.signalId}; curve:${mapping.scale}; smoothingMs:${mapping.smoothingMs}; missingData:${mapping.missingData}`,
+    `mapping:${entry.mappingId}; signal:${entry.signalId}; curve:${entry.curve}; smoothingMs:${entry.smoothingMs}; missingData:${entry.missingData}`,
     4096,
   );
 
-  if (isExecutableControlDecision(decision)) {
-    const basis: AuditumClaimBasis =
-      decision.status === "applied" ? "interpreted" : "inferred";
+  if (isNormalizedExecutable(entry)) {
+    const rawBasis: AuditumClaimBasis =
+      entry.status === "applied" ? "interpreted" : "inferred";
+    const basis = enforceClaimPermissionsBasis(rawBasis, claimPermissions);
     const uncertaintyParts: string[] = [];
-    if (decision.status === "held") {
+    if (entry.status === "held") {
       uncertaintyParts.push(
-        `Held prior bounded output due to ${decision.reason}; not a fresh measurement`,
+        `Held prior bounded output due to ${entry.reason}; not a fresh measurement`,
       );
-    } else if (decision.status === "uncertainty") {
+    } else if (entry.status === "uncertainty") {
       uncertaintyParts.push(
-        `Explicit uncertainty output (${decision.reason}); not a fresh measurement`,
+        `Explicit uncertainty output (${entry.reason}); not a fresh measurement`,
       );
     }
     uncertaintyParts.push(
@@ -1079,9 +1326,9 @@ function modulationDecisionToTierEvent(
     );
 
     return {
-      label: clampText(decision.target, 1024),
+      label: clampText(entry.target, 1024),
       start_utc: generatedAt,
-      value: Object.is(decision.outputValue, -0) ? 0 : decision.outputValue,
+      value: Object.is(entry.outputValue, -0) ? 0 : entry.outputValue,
       value_status: "known",
       confidence_kind: "not_provided",
       uncertainty: clampText(uncertaintyParts.join("; "), 1024),
@@ -1091,18 +1338,18 @@ function modulationDecisionToTierEvent(
   }
 
   const valueStatus: AuditumValueStatus =
-    decision.reason === "route-disabled" || decision.reason === "policy-refusal"
+    entry.reason === "route-disabled" || entry.reason === "policy-refusal"
       ? "withheld"
       : "unavailable";
   const absenceReason = clampText(
     sanitizer.sanitizeText(
-      `${decision.status} (${decision.reason}): ${decision.epistemicNote}`,
-    ),
+      `${entry.status} (${entry.reason}): ${entry.epistemicNote}`,
+    ) || `${entry.status} (${entry.reason})`,
     1024,
   );
 
   return {
-    label: clampText(decision.target, 1024),
+    label: clampText(entry.target, 1024),
     start_utc: generatedAt,
     value_status: valueStatus,
     absence_reason: absenceReason,
@@ -1116,6 +1363,7 @@ function mapSignalBasis(
   epistemicStatus: ObservedSignal["epistemicStatus"],
   temporalCharacter: ObservedSignal["temporalCharacter"],
   signalKind: ObservedSignal["signalKind"],
+  heardAllowed: boolean,
 ): AuditumClaimBasis {
   if (temporalCharacter === "forecast") {
     return "inferred";
@@ -1124,7 +1372,7 @@ function mapSignalBasis(
     case "measured":
       return "measured";
     case "reported":
-      return "observed";
+      return heardAllowed ? "observed" : "inferred";
     case "derived":
       return "inferred";
     case "interpreted":
@@ -1136,6 +1384,28 @@ function mapSignalBasis(
       if (signalKind === "generator") return "interpreted";
       return "undetermined";
   }
+}
+
+function enforceClaimPermissionsBasis(
+  basis: AuditumClaimBasis,
+  perms: AuditumClaimPermissions,
+): AuditumClaimBasis {
+  if (basis === "observed" && perms.heard_allowed === false) {
+    return perms.inferred_allowed === false ? "undetermined" : "inferred";
+  }
+  if (basis === "measured" && perms.measured_allowed === false) {
+    return perms.inferred_allowed === false ? "undetermined" : "inferred";
+  }
+  if (basis === "inferred" && perms.inferred_allowed === false) {
+    return "undetermined";
+  }
+  if (basis === "interpreted" && perms.interpreted_allowed === false) {
+    return "undetermined";
+  }
+  if (basis === "speculative" && perms.speculative_allowed === false) {
+    return "undetermined";
+  }
+  return basis;
 }
 
 function resolveSituatedEnvironment(
@@ -1264,7 +1534,10 @@ function resolveMasaLinkage(
       const safeHref = sanitizePublicUri(ref.href, sanitizer);
       if (safeHref !== undefined) linkage.href = safeHref;
     }
-    if (ref.integritySha256 !== undefined && SHA256_HEX_PATTERN.test(ref.integritySha256.toLowerCase())) {
+    if (
+      ref.integritySha256 !== undefined &&
+      SHA256_HEX_PATTERN.test(ref.integritySha256.toLowerCase())
+    ) {
       linkage.integrity_sha256 = ref.integritySha256.toLowerCase();
     }
     return linkage;
@@ -1349,6 +1622,18 @@ function toUtcTimestamp(value: string, fallback?: string): string {
   throw new MasaSnapshotInputError(`Invalid UTC timestamp: ${value}`);
 }
 
+function isSensitiveParamKey(key: string): boolean {
+  const normalized = key.normalize("NFKC").replace(/[^A-Za-z0-9]/gu, "").toLowerCase();
+  return SENSITIVE_PARAM_EXACT.test(normalized) || SENSITIVE_PARAM_SUFFIX.test(normalized);
+}
+
+/**
+ * Normalize and validate a public RFC 3986 HTTPS URI.
+ * - Rejects non-HTTPS schemes, credentials (`user:pass@`), private/local hosts,
+ *   and credential-bearing query or hash parameters (`api_key`, `token`, etc.).
+ * - Strips unresolved RFC 6570 template segments/queries (such as `{lat}` / `{lon}`
+ *   on Open-Meteo endpoint patterns) down to a clean RFC 3986 public endpoint base URI.
+ */
 function sanitizePublicUri(
   value: string | undefined,
   sanitizer: Sanitizer,
@@ -1356,13 +1641,66 @@ function sanitizePublicUri(
   if (value === undefined) return undefined;
   const trimmed = value.trim();
   if (trimmed.length === 0) return undefined;
-  if (LOCAL_PATH_PATTERN.test(trimmed) || isFilesystemPath(trimmed)) {
+  if (
+    new RegExp(LOCAL_PATH_PATTERN.source, "u").test(trimmed) ||
+    isFilesystemPath(trimmed) ||
+    trimmed.includes("\\") ||
+    new RegExp(INLINE_CREDENTIAL_PATTERN.source, "iu").test(trimmed)
+  ) {
+    sanitizer.redactions += 1;
+    return undefined;
+  }
+
+  let candidate = trimmed;
+  if (candidate.includes("{") || candidate.includes("}")) {
+    // Strip unresolved RFC 6570 template queries and path segments safely.
+    const schemeMatch = /^https:\/\/([^/?#]+)([^?#]*)/iu.exec(candidate);
+    if (schemeMatch === null) {
+      sanitizer.redactions += 1;
+      return undefined;
+    }
+    const authority = schemeMatch[1]!;
+    const rawPath = schemeMatch[2] ?? "";
+    if (authority.includes("@") || authority.includes("{") || authority.includes("}")) {
+      sanitizer.redactions += 1;
+      return undefined;
+    }
+    const pathSegments = rawPath.split("/");
+    const cleanSegments: string[] = [];
+    for (const seg of pathSegments) {
+      if (seg.includes("{") || seg.includes("}")) break;
+      cleanSegments.push(seg);
+    }
+    const cleanPath = cleanSegments.join("/").replace(/\/+$/u, "");
+    candidate = `https://${authority}${cleanPath}`;
+  }
+
+  if (!SAFE_HTTPS_RESOLVER_PATTERN.test(candidate)) {
+    sanitizer.redactions += 1;
+    return undefined;
+  }
+  if (candidate.slice(8).includes("://")) {
     sanitizer.redactions += 1;
     return undefined;
   }
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    const decoded = decodeURIComponent(candidate);
+    if (
+      /(?:^|[^a-z0-9_])file:/iu.test(decoded) ||
+      decoded.includes("\\") ||
+      decoded.slice(8).includes("://")
+    ) {
+      sanitizer.redactions += 1;
+      return undefined;
+    }
+  } catch {
+    sanitizer.redactions += 1;
+    return undefined;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:") {
       sanitizer.redactions += 1;
       return undefined;
     }
@@ -1375,14 +1713,21 @@ function sanitizePublicUri(
       return undefined;
     }
     for (const key of parsed.searchParams.keys()) {
-      if (SECRET_KEY_PATTERN.test(key)) {
+      if (isSensitiveParamKey(key)) {
         sanitizer.redactions += 1;
         return undefined;
       }
     }
-    return trimmed;
+    if (parsed.hash.length > 1) {
+      for (const key of new URLSearchParams(parsed.hash.slice(1)).keys()) {
+        if (isSensitiveParamKey(key)) {
+          sanitizer.redactions += 1;
+          return undefined;
+        }
+      }
+    }
+    return candidate;
   } catch {
-    // Reject relative filesystem-like paths or unparseable URIs from provider_uri/href.
     sanitizer.redactions += 1;
     return undefined;
   }
@@ -1394,7 +1739,7 @@ function isSafeLogicalId(value: string): boolean {
     trimmed.length > 0 &&
     trimmed.length <= 512 &&
     !isFilesystemPath(trimmed) &&
-    !LOCAL_PATH_PATTERN.test(trimmed)
+    !new RegExp(LOCAL_PATH_PATTERN.source, "u").test(trimmed)
   );
 }
 
@@ -1413,7 +1758,10 @@ function isLocalOrPrivateHost(hostname: string): boolean {
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
+    host.endsWith(".localdomain") ||
     host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home.arpa") ||
     host === "::1" ||
     host === "0.0.0.0" ||
     !host.includes(".")
@@ -1432,11 +1780,54 @@ class Sanitizer {
   sanitizeText(value: string): string {
     const trimmed = value.trim();
     if (trimmed.length === 0) return "";
-    if (isFilesystemPath(trimmed) || LOCAL_PATH_PATTERN.test(trimmed)) {
+    if (isFilesystemPath(trimmed)) {
       this.redactions += 1;
       return "[redacted-local-path]";
     }
-    return trimmed;
+
+    let result = trimmed;
+
+    // 1. Validate or scrub every embedded URI (including credential-bearing URLs,
+    //    URI templates, non-HTTPS schemes, private hosts, and file:// URIs).
+    result = result.replace(INLINE_URI_PATTERN, (match) => {
+      const stripped = match.replace(/[.,;!?)]+$/u, "");
+      const suffix = match.slice(stripped.length);
+      const safe = sanitizePublicUri(stripped, this);
+      if (safe !== undefined) {
+        return `${safe}${suffix}`;
+      }
+      return `[redacted-uri]${suffix}`;
+    });
+
+    // 2. Scrub inline local filesystem paths.
+    result = result.replace(LOCAL_PATH_PATTERN, (match) => {
+      this.redactions += 1;
+      const lead = /^\s/u.test(match) ? match[0] : "";
+      return `${lead}[redacted-local-path]`;
+    });
+
+    // 3. Scrub inline credential assignments, bearer tokens, and secret prefixes.
+    result = result.replace(BEARER_TOKEN_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+    result = result.replace(INLINE_CREDENTIAL_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+    result = result.replace(KNOWN_SECRET_PREFIX_PATTERN, () => {
+      this.redactions += 1;
+      return "[redacted-credential]";
+    });
+
+    // 4. Neutralize stray backslashes and space-separated slashes.
+    if (result.includes("\\")) {
+      this.redactions += 1;
+      result = result.replace(/\\+/gu, "-");
+    }
+    result = result.replace(/\s+\/\s+/gu, " or ");
+
+    return result;
   }
 }
 
@@ -1495,10 +1886,17 @@ function serializeJcs(value: unknown, ancestors: Set<object>, depth: number): st
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      return `[${value.map((item) => serializeJcs(item, ancestors, depth + 1)).join(",")}]`;
+      const items: string[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const elem = value[i];
+        items.push(elem === undefined ? "null" : serializeJcs(elem, ancestors, depth + 1));
+      }
+      return `[${items.join(",")}]`;
     }
     const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort(compareUtf16);
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort(compareUtf16);
     const parts: string[] = [];
     for (const key of keys) {
       assertNoLoneSurrogates(key);
