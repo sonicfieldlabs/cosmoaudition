@@ -276,6 +276,8 @@ const RFC3339_UTC_PATTERN =
   /^(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z$/u;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const SHA256_REF_PATTERN = /^sha256:[0-9a-f]{64}$/u;
+const PROFILE_ID_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\/[0-9]+(?:\.[0-9]+)?$/u;
 const SAFE_HTTPS_RESOLVER_PATTERN =
   /^https:\/\/(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]+))?(?:[/?](?:[a-zA-Z0-9._~:/?@!$&'()*+,;=-]|%[a-fA-F0-9]{2})*)?$/u;
 const INLINE_URI_PATTERN =
@@ -283,7 +285,8 @@ const INLINE_URI_PATTERN =
 const LOCAL_PATH_PATTERN =
   /(?:file:\/\/[^\s"'`]+|(?:^|[\s("'`])(?:\/(?:Users|home|var|tmp|etc|private|Volumes|opt|srv)\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+|~\/[^\s"'`]+|\.\.?\/[^\s"'`]+))/gu;
 const INLINE_CREDENTIAL_PATTERN =
-  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|passphrase|private[_-]?key|secret|session[_-]?token|token|authorization)\s*[=:]\s*[^\s;,&"'`]+/giu;
+  /\b(?:api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|passphrase|private[_-]?key|secret|session[_-]?token|session[_-]?id|token|authorization|auth|key|signature|sig|credential)\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s;,&"'`]+)/giu;
+const INLINE_USERINFO_PATTERN = /(?:^|[\s/])[^\s:@/]+:[^\s@/]+@[^\s"'<>()[\]]+/gu;
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu;
 const KNOWN_SECRET_PREFIX_PATTERN =
   /\b(?:AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,})\b/gu;
@@ -447,10 +450,16 @@ function buildAuditumExport(
     const def = getSourceDefinition(sourceId);
     const health = healthBySourceId.get(sourceId);
     const frameAttr = attributionBySourceId.get(sourceId);
-    const safeProvider = sanitizePublicUri(
-      frameAttr?.provider ?? def?.endpoint ?? def?.endpointPattern,
-      sanitizer,
-    );
+    const hasExplicitNullProvider =
+      frameAttr !== undefined &&
+      Object.prototype.hasOwnProperty.call(frameAttr, "provider") &&
+      frameAttr.provider === null;
+    const safeProvider = hasExplicitNullProvider
+      ? null
+      : sanitizePublicUri(
+          frameAttr?.provider ?? def?.endpoint ?? def?.endpointPattern,
+          sanitizer,
+        );
     const entry: Record<string, AuditumJsonValue> = {
       source_id: sourceId,
       label: sanitizer.sanitizeText(frameAttr?.label ?? def?.label ?? sourceId),
@@ -477,17 +486,18 @@ function buildAuditumExport(
   const channelDefinitions: AuditumJsonValue[] = snapshot.signals.map((signal) => {
     const catalogDef = getSignalDefinition(signal.id, signal.sourceId);
     const withheldReason = withheldChannels[signal.id];
+    const isWithheld = withheldReason !== undefined;
     const channel: Record<string, AuditumJsonValue> = {
       id: signal.id,
-      label: sanitizer.sanitizeText(signal.label),
+      label: isWithheld ? "Withheld channel" : sanitizer.sanitizeText(signal.label),
       layer: signal.layer,
-      unit: sanitizer.sanitizeText(signal.unit),
+      unit: isWithheld ? (catalogDef?.unit ?? "") : sanitizer.sanitizeText(signal.unit),
       source_id: signal.sourceId,
       epistemic_status: signal.epistemicStatus ?? catalogDef?.epistemicStatus ?? "reported",
       temporal_character:
         signal.temporalCharacter ?? catalogDef?.temporalCharacter ?? "context",
       signal_kind: signal.signalKind ?? catalogDef?.signalKind ?? "observation",
-      withheld: withheldReason !== undefined,
+      withheld: isWithheld,
     };
     const sphere = signal.sphere ?? catalogDef?.sphere;
     if (sphere !== undefined) {
@@ -812,7 +822,11 @@ function buildAuditumExport(
     modulationEntry === undefined ? signalObsEntry.id : modulationEntry.id,
   ];
   const logicalIds: string[] = [];
-  if (masaLink !== undefined && typeof masaLink.record_id === "string") {
+  if (
+    masaLink !== undefined &&
+    typeof masaLink.record_id === "string" &&
+    isSafeLogicalId(masaLink.record_id)
+  ) {
     logicalIds.push(masaLink.record_id);
   }
 
@@ -893,6 +907,11 @@ export function buildCosmoauditionAuditumCollection(
     if (!SHA256_REF_PATTERN.test(absent.genesisId)) {
       throw new MasaSnapshotInputError("Absent collection member has invalid genesisId.");
     }
+    let validatedLogicalIds: string[] | undefined;
+    if (absent.logicalIds !== undefined && absent.logicalIds.length > 0) {
+      assertUniqueSafeLogicalIds(absent.logicalIds, "absent member logical_ids");
+      validatedLogicalIds = absent.logicalIds.map((id) => id.trim());
+    }
     members.push({
       genesis_id: absent.genesisId,
       status: absent.status,
@@ -900,10 +919,10 @@ export function buildCosmoauditionAuditumCollection(
         sanitizer.sanitizeText(absent.absenceReason) || "Snapshot absent.",
         1024,
       ),
-      ...(absent.logicalIds && absent.logicalIds.length > 0
-        ? { logical_ids: absent.logicalIds.filter(isSafeLogicalId) }
-        : {}),
-      ...(absent.role === undefined ? {} : { role: clampText(absent.role, 128) }),
+      ...(validatedLogicalIds === undefined ? {} : { logical_ids: validatedLogicalIds }),
+      ...(absent.role === undefined
+        ? {}
+        : { role: clampText(sanitizer.sanitizeText(absent.role), 128) }),
     });
   }
 
@@ -922,7 +941,22 @@ export function buildCosmoauditionAuditumCollection(
   }
   if (options.extraTies !== undefined) {
     for (const tie of options.extraTies) {
-      ties.push(tie);
+      const sanitizedNote =
+        tie.note === undefined ? undefined : clampText(sanitizer.sanitizeText(tie.note), 2048);
+      ties.push({
+        from_genesis_id: tie.from_genesis_id,
+        to_genesis_id: tie.to_genesis_id,
+        ...(tie.from_layer_id === undefined ? {} : { from_layer_id: tie.from_layer_id }),
+        ...(tie.to_layer_id === undefined ? {} : { to_layer_id: tie.to_layer_id }),
+        ...(tie.from_time_range_ms === undefined
+          ? {}
+          : { from_time_range_ms: tie.from_time_range_ms }),
+        ...(tie.to_time_range_ms === undefined ? {} : { to_time_range_ms: tie.to_time_range_ms }),
+        relation_type: tie.relation_type,
+        ...(sanitizedNote === undefined || sanitizedNote.length === 0
+          ? {}
+          : { note: sanitizedNote }),
+      });
     }
   }
 
@@ -981,6 +1015,57 @@ export function buildCosmoauditionAuditumCollection(
 }
 
 function assertValidCollectionSemantics(collection: AuditumCollection): void {
+  if (
+    typeof collection.collection_id !== "string" ||
+    collection.collection_id.trim().length === 0 ||
+    collection.collection_id.length > 256
+  ) {
+    throw new MasaSnapshotInputError(
+      "COSMO_AUDITUM_COLLECTION_ID: collection_id must be a non-empty string of at most 256 characters.",
+    );
+  }
+  if (
+    typeof collection.title !== "string" ||
+    collection.title.trim().length === 0 ||
+    collection.title.length > 512
+  ) {
+    throw new MasaSnapshotInputError(
+      "COSMO_AUDITUM_COLLECTION_TITLE: title must be a non-empty string of at most 512 characters.",
+    );
+  }
+  if (!RFC3339_UTC_PATTERN.test(collection.created_at)) {
+    throw new MasaSnapshotInputError(
+      "COSMO_AUDITUM_COLLECTION_TIMESTAMP: created_at must be an RFC 3339 UTC timestamp.",
+    );
+  }
+  if (collection.profiles.length === 0) {
+    throw new MasaSnapshotInputError(
+      "COSMO_AUDITUM_COLLECTION_PROFILES: profiles must contain at least one profile identifier.",
+    );
+  }
+  const seenProfiles = new Set<string>();
+  for (const profile of collection.profiles) {
+    if (!PROFILE_ID_PATTERN.test(profile)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_PROFILE: Invalid profile identifier '${profile}'.`,
+      );
+    }
+    if (seenProfiles.has(profile)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_DUPLICATE_PROFILE: Duplicate profile '${profile}'.`,
+      );
+    }
+    seenProfiles.add(profile);
+  }
+  if (collection.logical_ids !== undefined) {
+    assertUniqueSafeLogicalIds(collection.logical_ids, "collection logical_ids");
+  }
+  if (collection.members.length === 0) {
+    throw new MasaSnapshotInputError(
+      "COSMO_AUDITUM_COLLECTION_MEMBERS: Collection must contain at least one member.",
+    );
+  }
+
   const policy = collection.missing_member_policy;
   const memberIds = new Set<AuditumSha256Ref>();
   const memberMeta = new Map<
@@ -994,6 +1079,31 @@ function assertValidCollectionSemantics(collection: AuditumCollection): void {
         `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid member genesis_id ${member.genesis_id}.`,
       );
     }
+    if (member.start_utc !== undefined && !RFC3339_UTC_PATTERN.test(member.start_utc)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_TIMESTAMP: Invalid member start_utc '${member.start_utc}'.`,
+      );
+    }
+    if (member.head_ids !== undefined) {
+      const seenHeads = new Set<string>();
+      for (const headId of member.head_ids) {
+        if (!SHA256_REF_PATTERN.test(headId)) {
+          throw new MasaSnapshotInputError(
+            `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid member head_id '${headId}'.`,
+          );
+        }
+        if (seenHeads.has(headId)) {
+          throw new MasaSnapshotInputError(
+            `COSMO_AUDITUM_COLLECTION_DUPLICATE_HEAD: Duplicate head_id '${headId}' on member ${member.genesis_id}.`,
+          );
+        }
+        seenHeads.add(headId);
+      }
+    }
+    if (member.logical_ids !== undefined) {
+      assertUniqueSafeLogicalIds(member.logical_ids, `member ${member.genesis_id} logical_ids`);
+    }
+
     const status = member.status ?? "present";
     const prior = memberMeta.get(member.genesis_id);
     if (prior !== undefined) {
@@ -1029,6 +1139,35 @@ function assertValidCollectionSemantics(collection: AuditumCollection): void {
   }
 
   for (const tie of collection.ties ?? []) {
+    if (!SHA256_REF_PATTERN.test(tie.from_genesis_id)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid tie from_genesis_id '${tie.from_genesis_id}'.`,
+      );
+    }
+    if (!SHA256_REF_PATTERN.test(tie.to_genesis_id)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid tie to_genesis_id '${tie.to_genesis_id}'.`,
+      );
+    }
+    if (tie.from_layer_id !== undefined && !SHA256_REF_PATTERN.test(tie.from_layer_id)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid tie from_layer_id '${tie.from_layer_id}'.`,
+      );
+    }
+    if (tie.to_layer_id !== undefined && !SHA256_REF_PATTERN.test(tie.to_layer_id)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_INVALID_ID: Invalid tie to_layer_id '${tie.to_layer_id}'.`,
+      );
+    }
+    if (
+      typeof tie.relation_type !== "string" ||
+      tie.relation_type.trim().length === 0 ||
+      tie.relation_type.length > 128
+    ) {
+      throw new MasaSnapshotInputError(
+        "COSMO_AUDITUM_COLLECTION_TIE_RELATION: Collection tie relation_type must be a non-empty string of at most 128 characters.",
+      );
+    }
     if (!memberIds.has(tie.from_genesis_id) || !memberIds.has(tie.to_genesis_id)) {
       throw new MasaSnapshotInputError(
         "COSMO_AUDITUM_COLLECTION_UNDECLARED_TIE: Collection tie references an undeclared member.",
@@ -1059,6 +1198,24 @@ function assertValidCollectionSemantics(collection: AuditumCollection): void {
   }
 }
 
+function assertUniqueSafeLogicalIds(ids: readonly string[], label: string): void {
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== "string" || !isSafeLogicalId(raw)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_LOGICAL_ID: Invalid entry in ${label}.`,
+      );
+    }
+    const normalized = raw.trim();
+    if (seen.has(normalized)) {
+      throw new MasaSnapshotInputError(
+        `COSMO_AUDITUM_COLLECTION_DUPLICATE_LOGICAL_ID: Duplicate entry '${normalized}' in ${label}.`,
+      );
+    }
+    seen.add(normalized);
+  }
+}
+
 function normalizeRecordedControl(
   control: ModulationControlView,
   withheldChannels: Readonly<Record<string, string>>,
@@ -1078,23 +1235,27 @@ function normalizeRecordedControl(
       curve: control.curve,
       smoothingMs: control.smoothingMs,
       missingData: control.missingData,
-      epistemicNote: `${control.epistemicNote} Channel withheld: ${withheldReason}.`,
+      epistemicNote: "",
     };
   }
+  const isPolicyWithheld =
+    control.status === "refused" ||
+    control.reason === "policy-refusal" ||
+    control.reason === "route-disabled";
   return {
     mappingId: control.mappingId,
     signalId: control.signalId,
     target: control.target,
     status: control.status,
     reason: control.reason,
-    outputValue: control.outputValue,
-    normalizedInput: control.normalizedInput,
-    rawNormalizedInput: control.rawNormalizedInput,
+    outputValue: isPolicyWithheld ? null : control.outputValue,
+    normalizedInput: isPolicyWithheld ? null : control.normalizedInput,
+    rawNormalizedInput: isPolicyWithheld ? null : control.rawNormalizedInput,
     mappingAmount: control.mappingAmount,
     curve: control.curve,
     smoothingMs: control.smoothingMs,
     missingData: control.missingData,
-    epistemicNote: control.epistemicNote,
+    epistemicNote: isPolicyWithheld ? "" : control.epistemicNote,
   };
 }
 
@@ -1122,7 +1283,7 @@ function computeSnapshotModulationEntries(
           curve: mapping.scale,
           smoothingMs: mapping.smoothingMs,
           missingData: mapping.missingData,
-          epistemicNote: `${mapping.epistemicNote} Channel withheld: ${withheldChannels[signal.id]}.`,
+          epistemicNote: "",
         });
         continue;
       }
@@ -1136,20 +1297,29 @@ function computeSnapshotModulationEntries(
           ? {}
           : { previousOutput }),
       });
+      const isPolicyWithheld =
+        decision.status === "refused" ||
+        decision.reason === "policy-refusal" ||
+        decision.reason === "route-disabled";
       entries.push({
         mappingId: mapping.id,
         signalId: signal.id,
         target: mapping.target,
         status: decision.status,
         reason: decision.reason,
-        outputValue: isExecutableControlDecision(decision) ? decision.outputValue : null,
-        normalizedInput: decision.normalizedInput,
-        rawNormalizedInput: decision.rawNormalizedInput ?? decision.normalizedInput,
+        outputValue:
+          !isPolicyWithheld && isExecutableControlDecision(decision)
+            ? decision.outputValue
+            : null,
+        normalizedInput: isPolicyWithheld ? null : decision.normalizedInput,
+        rawNormalizedInput: isPolicyWithheld
+          ? null
+          : (decision.rawNormalizedInput ?? decision.normalizedInput),
         mappingAmount: decision.mappingAmount ?? 1,
         curve: mapping.scale,
         smoothingMs: mapping.smoothingMs,
         missingData: mapping.missingData,
-        epistemicNote: decision.epistemicNote,
+        epistemicNote: isPolicyWithheld ? "" : decision.epistemicNote,
       });
     }
   }
@@ -1201,14 +1371,17 @@ function signalToTierEvent(
       : undefined;
   const safeUnit = sanitizer.sanitizeText(signal.unit);
 
-  // Withheld channels suppress raw readings, signal notes, and error prose completely.
+  // Withheld channels suppress raw readings, labels, units, signal notes, and error prose completely.
   if (withheldReason !== undefined) {
+    const withheldUnit = catalogDef?.unit;
     return {
       label: clampText(signal.id, 1024),
       start_utc: startUtc,
       ...(validEndUtc === undefined ? {} : { end_utc: validEndUtc }),
       value_status: "withheld",
-      ...(safeUnit.length > 0 ? { unit: clampText(safeUnit, 64) } : {}),
+      ...(withheldUnit !== undefined && withheldUnit.length > 0
+        ? { unit: clampText(withheldUnit, 64) }
+        : {}),
       absence_reason: clampText(
         sanitizer.sanitizeText(withheldReason) || "Sensor channel withheld by policy.",
         1024,
@@ -1337,16 +1510,23 @@ function modulationEntryToTierEvent(
     };
   }
 
-  const valueStatus: AuditumValueStatus =
-    entry.reason === "route-disabled" || entry.reason === "policy-refusal"
-      ? "withheld"
-      : "unavailable";
-  const absenceReason = clampText(
-    sanitizer.sanitizeText(
-      `${entry.status} (${entry.reason}): ${entry.epistemicNote}`,
-    ) || `${entry.status} (${entry.reason})`,
-    1024,
-  );
+  const isPolicyWithheld =
+    entry.status === "refused" ||
+    entry.reason === "route-disabled" ||
+    entry.reason === "policy-refusal";
+  const valueStatus: AuditumValueStatus = isPolicyWithheld ? "withheld" : "unavailable";
+  const absenceReason = isPolicyWithheld
+    ? entry.reason === "route-disabled"
+      ? "Control route disabled by operator policy (route-disabled)."
+      : "Control withheld by policy (policy-refusal)."
+    : clampText(
+        sanitizer.sanitizeText(
+          entry.epistemicNote.trim().length > 0
+            ? `${entry.status} (${entry.reason}): ${entry.epistemicNote}`
+            : `${entry.status} (${entry.reason})`,
+        ) || `${entry.status} (${entry.reason})`,
+        1024,
+      );
 
   return {
     label: clampText(entry.target, 1024),
@@ -1498,7 +1678,7 @@ function resolveMasaLinkage(
   if (options.masaRecord !== undefined) {
     const record = options.masaRecord;
     const linkage: Record<string, AuditumJsonValue> = {
-      record_id: record.id,
+      record_id: sanitizer.sanitizeText(record.id),
       masa_version: record.masaVersion,
       profiles: [...record.profiles],
       disclosure: record.disclosure,
@@ -1735,12 +1915,31 @@ function sanitizePublicUri(
 
 function isSafeLogicalId(value: string): boolean {
   const trimmed = value.trim();
-  return (
-    trimmed.length > 0 &&
-    trimmed.length <= 512 &&
-    !isFilesystemPath(trimmed) &&
-    !new RegExp(LOCAL_PATH_PATTERN.source, "u").test(trimmed)
-  );
+  if (trimmed.length === 0 || trimmed.length > 512) return false;
+  if (trimmed.includes("[redacted-")) return false;
+  if (
+    isFilesystemPath(trimmed) ||
+    new RegExp(LOCAL_PATH_PATTERN.source, "u").test(trimmed) ||
+    new RegExp(INLINE_CREDENTIAL_PATTERN.source, "iu").test(trimmed) ||
+    new RegExp(INLINE_USERINFO_PATTERN.source, "u").test(trimmed) ||
+    new RegExp(BEARER_TOKEN_PATTERN.source, "iu").test(trimmed) ||
+    new RegExp(KNOWN_SECRET_PREFIX_PATTERN.source, "u").test(trimmed)
+  ) {
+    return false;
+  }
+  const uriMatches = trimmed.match(new RegExp(INLINE_URI_PATTERN.source, "giu"));
+  if (uriMatches !== null) {
+    const probe = new Sanitizer();
+    for (const match of uriMatches) {
+      if (sanitizePublicUri(match, probe) !== match) return false;
+    }
+  }
+  const queryPattern = /[?&#]([^=&#\s]+)=/gu;
+  let queryMatch: RegExpExecArray | null;
+  while ((queryMatch = queryPattern.exec(trimmed)) !== null) {
+    if (isSensitiveParamKey(queryMatch[1]!)) return false;
+  }
+  return true;
 }
 
 function isFilesystemPath(value: string): boolean {
@@ -1806,7 +2005,23 @@ class Sanitizer {
       return `${lead}[redacted-local-path]`;
     });
 
-    // 3. Scrub inline credential assignments, bearer tokens, and secret prefixes.
+    // 3. Scrub inline credential assignments, sensitive query parameters, bare
+    //    userinfo, bearer tokens, and secret prefixes.
+    result = result.replace(
+      /([?&#])([^=&#\s]+)=([^&#\s"'`]*)/gu,
+      (match, sep: string, key: string) => {
+        if (isSensitiveParamKey(key)) {
+          this.redactions += 1;
+          return `${sep}[redacted-credential]`;
+        }
+        return match;
+      },
+    );
+    result = result.replace(INLINE_USERINFO_PATTERN, (match) => {
+      this.redactions += 1;
+      const lead = /^[\s/]/u.test(match) ? match[0] : "";
+      return `${lead}[redacted-uri]`;
+    });
     result = result.replace(BEARER_TOKEN_PATTERN, () => {
       this.redactions += 1;
       return "[redacted-credential]";

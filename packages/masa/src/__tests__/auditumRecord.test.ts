@@ -438,8 +438,11 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
     }
   });
 
-  it("suppresses raw notes and readings on withheld channels and scrubs api_key query params and credential URLs everywhere", async () => {
+  it("suppresses raw notes, labels, and readings on withheld channels, suppresses disabled/withheld control epistemic notes, and scrubs credentials and local paths everywhere", async () => {
     const core = await loadAuditumCore();
+    const syntheticUserPath = ["", "Users", "alice", "cosmo", "local.json"].join("/");
+    const syntheticFileUri = ["file:", "", "", "Users", "alice", "session"].join("/");
+
     const snapshot: SnapshotLike = {
       ...situatedSnapshot(),
       coordinates: { latitude: 6.2442, longitude: -75.5812 },
@@ -447,6 +450,7 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
         signal({
           id: "browser_fetch_latency",
           sourceId: "browser_fetch_latency",
+          label: "Private router latency 99.4 ms at home studio",
           layer: "interface",
           unit: "ms",
           value: 99.4,
@@ -458,7 +462,8 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
           sourceId: "usgs_earthquakes",
           value: 3,
           notes:
-            "Fetched via https://api.example.com/v1/quakes?api_key=TOPSECRET999&limit=5 from /Users/alice/cosmo/local.json",
+            `Fetched via https://api.example.com/v1/quakes?api_key=TOPSECRET999&limit=5 from ${syntheticUserPath} ` +
+            'auth="AUTH_QUOTED_SECRET" key=RAW_KEY_VAL signature=\'SIG_QUOTED_VAL\' sig=SHORT_SIG_VAL',
           epistemicStatus: "derived",
           signalKind: "derived",
         }),
@@ -467,7 +472,7 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
 
     const exported = buildSnapshotAuditumRecord(snapshot, {
       subject:
-        "Run from file:///Users/alice/session using https://user:pass@api.example.com/feed?token=SECRET",
+        `Run from ${syntheticFileUri} using https://user:pass@api.example.com/feed?token=SECRET auth=INLINE_AUTH`,
       withheldChannels: {
         browser_fetch_latency: "Withheld by local privacy rule.",
       },
@@ -478,14 +483,31 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
     });
 
     const fullJson = JSON.stringify(exported.layers);
-    // Withheld channel suppresses raw value AND raw signal notes completely!
+    // Withheld channel suppresses raw value, raw channel label, AND raw signal notes across ALL layers!
     expect(fullJson).not.toContain("99.4");
     expect(fullJson).not.toContain("home router");
-    // Credential query parameters (api_key, token) and userinfo URLs scrubbed everywhere!
+    expect(fullJson).not.toContain("home studio");
+    const encChannels = exported.encounter.layer.ext?.[COSMOAUDITION_AUDITUM_PROFILE_ID]
+      ?.channels as Array<Record<string, unknown>>;
+    const sigChannels = exported.signalObservation.layer.ext?.[COSMOAUDITION_AUDITUM_PROFILE_ID]
+      ?.channels as Array<Record<string, unknown>>;
+    expect(encChannels.find((c) => c.id === "browser_fetch_latency")?.label).toBe(
+      "Withheld channel",
+    );
+    expect(sigChannels.find((c) => c.id === "browser_fetch_latency")?.label).toBe(
+      "Withheld channel",
+    );
+
+    // Credential query parameters (api_key, token), userinfo URLs, and free-text auth/key/signature scrubbed everywhere!
     expect(fullJson).not.toContain("TOPSECRET999");
     expect(fullJson).not.toContain("TOPSECRET888");
     expect(fullJson).not.toContain("user:pass@");
     expect(fullJson).not.toContain("api_key=");
+    expect(fullJson).not.toContain("AUTH_QUOTED_SECRET");
+    expect(fullJson).not.toContain("INLINE_AUTH");
+    expect(fullJson).not.toContain("RAW_KEY_VAL");
+    expect(fullJson).not.toContain("SIG_QUOTED_VAL");
+    expect(fullJson).not.toContain("SHORT_SIG_VAL");
     // Exact coordinates and local paths never leak!
     expect(fullJson).not.toContain("6.2442");
     expect(fullJson).not.toContain("-75.5812");
@@ -501,6 +523,82 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
     });
     expect(withheldEvent?.value).toBeUndefined();
     expect(withheldEvent?.uncertainty).toBeUndefined();
+
+    // ModulationFrame: recorded control epistemicNote prose suppressed on withheld/disabled controls,
+    // credential-bearing frameId excluded from logical_ids and scrubbed, and explicit provider: null preserved!
+    const baseFrame = buildModulationFrame({
+      generatedAt: snapshot.generatedAt,
+      mode: snapshot.mode,
+      signals: snapshot.signals,
+      sources: snapshot.sources,
+      routes: Object.fromEntries(
+        mappingCatalog.map((mapping) => [
+          mapping.id,
+          { enabled: mapping.signalId !== "earthquake_count_1h", amount: 0.5 },
+        ]),
+      ),
+      frameId: "cosmo:frame:1?api_key=TOPSECRET_FRAME_KEY&sig=FRAME_SIG",
+      masaRecordHref: "https://records.example.org/masa/1",
+    });
+
+    const hardenedFrame = {
+      ...baseFrame,
+      controls: baseFrame.controls.map((control) =>
+        control.signalId === "browser_fetch_latency"
+          ? {
+              ...control,
+              epistemicNote: "PRIVATE_WITHHELD_CONTROL_PROSE reading 99.4 ms",
+            }
+          : control.signalId === "earthquake_count_1h"
+            ? {
+                ...control,
+                epistemicNote: "PRIVATE_DISABLED_ROUTE_PROSE internal calibration note",
+              }
+            : control,
+      ),
+      attribution: baseFrame.attribution.map((attr) =>
+        attr.sourceId === "usgs_earthquakes" ? { ...attr, provider: null } : attr,
+      ),
+    };
+
+    const frameExport = buildModulationFrameAuditumRecord(hardenedFrame, {
+      withheldChannels: {
+        browser_fetch_latency: "Withheld by operator privacy rule.",
+      },
+    });
+    const frameJson = JSON.stringify(frameExport.layers);
+    // Credential-bearing frameId MUST NOT survive in logicalIds or layers!
+    expect(frameExport.logicalIds).toEqual([]);
+    expect(frameJson).not.toContain("TOPSECRET_FRAME_KEY");
+    expect(frameJson).not.toContain("FRAME_SIG");
+    // Recorded epistemicNote prose MUST NOT survive policy withholding or disabled routes!
+    expect(frameJson).not.toContain("PRIVATE_WITHHELD_CONTROL_PROSE");
+    expect(frameJson).not.toContain("PRIVATE_DISABLED_ROUTE_PROSE");
+    expect(frameJson).not.toContain("99.4");
+    expect(frameJson).not.toContain("home studio");
+
+    const modEvents = frameExport.modulationObservation?.layer.tiers[0]?.events ?? [];
+    const latencyModEvent = modEvents.find((e) => e.notes?.includes("signal:browser_fetch_latency"));
+    expect(latencyModEvent).toMatchObject({
+      value_status: "withheld",
+      absence_reason: "Control withheld by policy (policy-refusal).",
+      basis: "undetermined",
+    });
+    const quakeModEvent = modEvents.find((e) => e.notes?.includes("signal:earthquake_count_1h"));
+    expect(quakeModEvent).toMatchObject({
+      value_status: "withheld",
+      absence_reason: "Control route disabled by operator policy (route-disabled).",
+      basis: "undetermined",
+    });
+
+    // Explicit provider: null in frame attribution MUST stay null (never fall back to USGS catalog URI)!
+    const encSources = frameExport.encounter.layer.ext?.[COSMOAUDITION_AUDITUM_PROFILE_ID]
+      ?.sources as Array<Record<string, unknown>>;
+    const sigSources = frameExport.signalObservation.layer.ext?.[COSMOAUDITION_AUDITUM_PROFILE_ID]
+      ?.sources as Array<Record<string, unknown>>;
+    expect(encSources.find((s) => s.source_id === "usgs_earthquakes")?.provider_uri).toBeNull();
+    expect(sigSources.find((s) => s.source_id === "usgs_earthquakes")?.provider_uri).toBeNull();
+    expect(frameJson).not.toContain("earthquake.usgs.gov");
 
     // Every declared source in sourceDefinitions (including Open-Meteo, Wikimedia, World Bank templates)
     // normalizes cleanly to RFC 3986 URIs passing @auditum/core export authorization.
@@ -529,6 +627,7 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
 
     if (core !== undefined) {
       await packVerifyAndAuthorize(core, exported);
+      await packVerifyAndAuthorize(core, frameExport);
       await packVerifyAndAuthorize(core, allSourcesExport);
     }
   });
@@ -636,5 +735,70 @@ describe("Cosmoaudition Auditum Record adapter (org.sonicfieldlabs.cosmoaudition
         ],
       }),
     ).toThrow(/UNDECLARED_TIE/);
+
+    // Reject duplicate logical_ids on absent members.
+    expect(() =>
+      buildCosmoauditionAuditumCollection([firstExport], {
+        absentMembers: [
+          {
+            genesisId: `sha256:${"e".repeat(64)}`,
+            status: "withheld",
+            absenceReason: "Withheld snapshot.",
+            logicalIds: ["urn:cosmo:dup:1", "urn:cosmo:dup:1"],
+          },
+        ],
+      }),
+    ).toThrow(/DUPLICATE_LOGICAL_ID/);
+
+    // Reject credential-bearing logical_ids on absent members.
+    expect(() =>
+      buildCosmoauditionAuditumCollection([firstExport], {
+        absentMembers: [
+          {
+            genesisId: `sha256:${"e".repeat(64)}`,
+            status: "withheld",
+            absenceReason: "Withheld snapshot.",
+            logicalIds: ["urn:cosmo:snap:1?api_key=SECRET"],
+          },
+        ],
+      }),
+    ).toThrow(/LOGICAL_ID/);
+
+    // Reject empty or whitespace-only relation_type on ties.
+    expect(() =>
+      buildCosmoauditionAuditumCollection([firstExport, secondExport], {
+        extraTies: [
+          {
+            from_genesis_id: secondExport.genesisId,
+            to_genesis_id: firstExport.genesisId,
+            relation_type: "   ",
+          },
+        ],
+      }),
+    ).toThrow(/TIE_RELATION/);
+
+    // Scrub credentials from portable tie notes while remaining schema-valid.
+    const scrubbedTieCollection = buildCosmoauditionAuditumCollection([firstExport, secondExport], {
+      extraTies: [
+        {
+          from_genesis_id: secondExport.genesisId,
+          to_genesis_id: firstExport.genesisId,
+          relation_type: "cosmo:paired-with",
+          note: 'Paired via https://user:pass@api.example.com/x?token=SECRET auth="TIE_SECRET"',
+        },
+      ],
+    });
+    const tieJson = JSON.stringify(scrubbedTieCollection.ties);
+    expect(tieJson).not.toContain("user:pass@");
+    expect(tieJson).not.toContain("TIE_SECRET");
+    if (validators !== undefined) {
+      expect(
+        validators.validateCollection(scrubbedTieCollection),
+        JSON.stringify(validators.validateCollection.errors),
+      ).toBe(true);
+    }
+    if (core !== undefined) {
+      expect(() => core.validateCollection(scrubbedTieCollection)).not.toThrow();
+    }
   });
 });
