@@ -160,12 +160,14 @@ const withheldChannelIdPattern = /^[A-Za-z0-9_.:-]+$/u;
 const MAX_WITHHELD_CHANNELS = 64;
 
 function parseWithheldChannels(
-  value: string | undefined,
+  values: readonly string[] | undefined,
 ): { value?: Record<string, string> } | { error: string } {
-  if (value === undefined || value.trim() === "") return {};
-  if (value.length > 2048) return { error: "withheld selection is too long." };
-  const ids = value
-    .split(",")
+  if (values === undefined || values.length === 0) return {};
+  if (values.every((entry) => entry.trim() === "")) return {};
+  const totalLength = values.reduce((sum, entry) => sum + entry.length, 0);
+  if (totalLength > 2048) return { error: "withheld selection is too long." };
+  const ids = values
+    .flatMap((entry) => entry.split(","))
     .map((id) => id.trim())
     .filter(Boolean);
   if (ids.length === 0 || ids.length > MAX_WITHHELD_CHANNELS) {
@@ -183,6 +185,37 @@ function parseWithheldChannels(
       unique.map((id) => [id, "Withheld by operator request."]),
     ),
   };
+}
+
+function parseWithheldChannelsObject(
+  value: unknown,
+): { value?: Record<string, string> } | { error: string } {
+  if (value === undefined) return {};
+  if (!isPlainObject(value)) {
+    return {
+      error: "withheldChannels must be an object mapping channel ids to reasons.",
+    };
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) return {};
+  if (entries.length > MAX_WITHHELD_CHANNELS) {
+    return {
+      error: `withheldChannels must contain at most ${MAX_WITHHELD_CHANNELS} channel ids.`,
+    };
+  }
+  const normalized: Record<string, string> = {};
+  for (const [id, reason] of entries) {
+    if (!withheldChannelIdPattern.test(id)) {
+      return { error: `invalid withheld channel id: ${id}` };
+    }
+    if (typeof reason !== "string" || reason.trim() === "" || reason.length > 512) {
+      return {
+        error: `withheldChannels.${id} must be a non-empty string of at most 512 characters.`,
+      };
+    }
+    normalized[id] = reason.trim();
+  }
+  return { value: normalized };
 }
 
 function parseDownloadFlag(
@@ -356,28 +389,22 @@ apiRoutes.get("/stream", async (context) => {
   });
 });
 
-apiRoutes.get("/snapshot/auditum", async (context) => {
-  const parsed = snapshotOptionsFromQuery(context);
-  if ("error" in parsed) {
-    return context.json({ error: parsed.error }, 400);
-  }
-  const withheld = parseWithheldChannels(context.req.query("withheld"));
-  if ("error" in withheld) {
-    return context.json({ error: withheld.error }, 400);
-  }
-  const download = parseDownloadFlag(context.req.query("download"));
-  if ("error" in download) {
-    return context.json({ error: download.error }, 400);
-  }
-
-  const snapshot = await collectSnapshot(parsed.options);
+async function auditumBundleResponse(
+  context: {
+    header(name: string, value: string): void;
+    body(data: string): Response;
+    json(value: unknown, status: 422 | 500): Response;
+  },
+  snapshot: SnapshotLike,
+  withheldChannels: Record<string, string> | undefined,
+  download: boolean,
+  noStore: boolean,
+): Promise<Response> {
   try {
     const masaRecord = await buildSnapshotMatterRecord(snapshot);
     const auditum = buildSnapshotAuditumRecord(snapshot, {
       masaRecord,
-      ...(withheld.value === undefined
-        ? {}
-        : { withheldChannels: withheld.value }),
+      ...(withheldChannels === undefined ? {} : { withheldChannels }),
     });
     const bundle = {
       format: "auditum/1" as const,
@@ -393,7 +420,10 @@ apiRoutes.get("/snapshot/auditum", async (context) => {
       disclosures: [] as const,
     };
     context.header("Content-Type", "application/json; charset=UTF-8");
-    if (download.value) {
+    if (noStore) {
+      context.header("Cache-Control", "no-store");
+    }
+    if (download) {
       context.header(
         "Content-Disposition",
         `attachment; filename="cosmoaudition-${safeFilenamePart(snapshot.mode)}-snapshot.auditum.json"`,
@@ -403,6 +433,132 @@ apiRoutes.get("/snapshot/auditum", async (context) => {
   } catch (error) {
     return masaErrorResponse(context, error);
   }
+}
+
+async function readPostedSnapshot(context: {
+  req: {
+    header(name: string): string | undefined;
+    raw: { body: ReadableStream<Uint8Array> | null };
+  };
+  json(value: unknown, status: 400 | 413 | 415 | 422): Response;
+}): Promise<{ value: SnapshotLike & Record<string, unknown> } | { response: Response }> {
+  const contentLength = Number(context.req.header("content-length"));
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > MAX_POSTED_SNAPSHOT_BYTES
+  ) {
+    return {
+      response: context.json(
+        { error: "Snapshot payload exceeds the 1 MiB boundary." },
+        413,
+      ),
+    };
+  }
+  const contentType = context.req.header("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("json")) {
+    return {
+      response: context.json(
+        { error: "Snapshot payload must use a JSON content type." },
+        415,
+      ),
+    };
+  }
+  let text: string;
+  try {
+    text = await readBoundedText(
+      context.req.raw.body,
+      MAX_POSTED_SNAPSHOT_BYTES,
+    );
+  } catch (error) {
+    return {
+      response:
+        error instanceof PayloadTooLargeError
+          ? context.json(
+              { error: "Snapshot payload exceeds the 1 MiB boundary." },
+              413,
+            )
+          : context.json(
+              { error: "Snapshot payload could not be read as UTF-8 JSON." },
+              400,
+            ),
+    };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    return {
+      response: context.json({ error: "Snapshot payload is not valid JSON." }, 400),
+    };
+  }
+  if (!isSnapshotEnvelope(value)) {
+    return {
+      response: context.json(
+        { error: "Snapshot payload is missing its bounded envelope." },
+        422,
+      ),
+    };
+  }
+  return { value: value as SnapshotLike & Record<string, unknown> };
+}
+
+apiRoutes.get("/snapshot/auditum", async (context) => {
+  const parsed = snapshotOptionsFromQuery(context);
+  if ("error" in parsed) {
+    return context.json({ error: parsed.error }, 400);
+  }
+  const withheld = parseWithheldChannels(context.req.queries("withheld"));
+  if ("error" in withheld) {
+    return context.json({ error: withheld.error }, 400);
+  }
+  const download = parseDownloadFlag(context.req.query("download"));
+  if ("error" in download) {
+    return context.json({ error: download.error }, 400);
+  }
+
+  const snapshot = await collectSnapshot(parsed.options);
+  return auditumBundleResponse(context, snapshot, withheld.value, download.value, false);
+});
+
+apiRoutes.post("/snapshot/auditum", async (context) => {
+  const withheldQuery = parseWithheldChannels(context.req.queries("withheld"));
+  if ("error" in withheldQuery) {
+    return context.json({ error: withheldQuery.error }, 400);
+  }
+  const download = parseDownloadFlag(context.req.query("download"));
+  if ("error" in download) {
+    return context.json({ error: download.error }, 400);
+  }
+
+  const posted = await readPostedSnapshot(context);
+  if ("response" in posted) {
+    return posted.response;
+  }
+  const { withheldChannels: rawWithheldChannels, ...snapshot } = posted.value;
+  const withheldBody = parseWithheldChannelsObject(rawWithheldChannels);
+  if ("error" in withheldBody) {
+    return context.json({ error: withheldBody.error }, 400);
+  }
+  const mergedWithheld =
+    withheldQuery.value !== undefined || withheldBody.value !== undefined
+      ? {
+          ...(withheldQuery.value ?? {}),
+          ...(withheldBody.value ?? {}),
+        }
+      : undefined;
+  if (
+    mergedWithheld !== undefined &&
+    Object.keys(mergedWithheld).length > MAX_WITHHELD_CHANNELS
+  ) {
+    return context.json(
+      {
+        error: `withheld must select between 1 and ${MAX_WITHHELD_CHANNELS} channel ids.`,
+      },
+      400,
+    );
+  }
+
+  return auditumBundleResponse(context, snapshot, mergedWithheld, download.value, true);
 });
 
 apiRoutes.get("/snapshot/masa", async (context) => {
@@ -427,52 +583,11 @@ apiRoutes.get("/snapshot/masa", async (context) => {
 });
 
 apiRoutes.post("/snapshot/masa", async (context) => {
-  const contentLength = Number(context.req.header("content-length"));
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > MAX_POSTED_SNAPSHOT_BYTES
-  ) {
-    return context.json(
-      { error: "Snapshot payload exceeds the 1 MiB boundary." },
-      413,
-    );
+  const posted = await readPostedSnapshot(context);
+  if ("response" in posted) {
+    return posted.response;
   }
-  const contentType = context.req.header("content-type")?.toLowerCase() ?? "";
-  if (!contentType.includes("json")) {
-    return context.json(
-      { error: "Snapshot payload must use a JSON content type." },
-      415,
-    );
-  }
-  let text: string;
-  try {
-    text = await readBoundedText(
-      context.req.raw.body,
-      MAX_POSTED_SNAPSHOT_BYTES,
-    );
-  } catch (error) {
-    return error instanceof PayloadTooLargeError
-      ? context.json(
-          { error: "Snapshot payload exceeds the 1 MiB boundary." },
-          413,
-        )
-      : context.json(
-          { error: "Snapshot payload could not be read as UTF-8 JSON." },
-          400,
-        );
-  }
-  let value: unknown;
-  try {
-    value = JSON.parse(text) as unknown;
-  } catch {
-    return context.json({ error: "Snapshot payload is not valid JSON." }, 400);
-  }
-  if (!isSnapshotEnvelope(value)) {
-    return context.json(
-      { error: "Snapshot payload is missing its bounded envelope." },
-      422,
-    );
-  }
+  const value = posted.value;
 
   try {
     const record = await buildSnapshotMatterRecord(value);

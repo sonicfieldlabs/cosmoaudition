@@ -1523,25 +1523,17 @@ export function CosmoauditionApp() {
   async function exportAuditum(): Promise<void> {
     if (!snapshot) return;
     try {
-      const mode =
-        snapshot.mode === "fixture" || snapshot.originMode === "fixture"
-          ? "fixture"
-          : "live";
-      const params = new URLSearchParams({
-        mode,
-        download: "1"
+      const response = await fetch(`${apiBaseUrl}/api/snapshot/auditum?download=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...snapshot,
+          mappingRoutes: routes,
+          ...(engineRef.current
+            ? { previousOutputs: engineRef.current.getControlState() }
+            : {})
+        })
       });
-      const sourceIds = snapshot.selectedSourceIds ?? acquisitionScopes[acquisitionScope].sourceIds;
-      if (sourceIds.length > 0) {
-        params.set("sources", sourceIds.join(","));
-      }
-      const lat = snapshot.coordinates?.latitude ?? locality.latitude;
-      const lon = snapshot.coordinates?.longitude ?? locality.longitude;
-      if (Number.isFinite(lat) && Number.isFinite(lon)) {
-        params.set("lat", lat.toFixed(4));
-        params.set("lon", lon.toFixed(4));
-      }
-      const response = await fetch(`${apiBaseUrl}/api/snapshot/auditum?${params.toString()}`);
       if (!response.ok) throw new Error(`Auditum export failed: HTTP ${response.status}`);
       const bundle = await response.text();
       downloadBlob(
