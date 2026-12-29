@@ -1727,11 +1727,22 @@ function resolveMasaLinkage(
 }
 
 function assertBoundedAuditumSnapshot(snapshot: SnapshotLike): void {
-  if (!Number.isFinite(Date.parse(snapshot.generatedAt))) {
+  if (
+    typeof snapshot.generatedAt !== "string" ||
+    !Number.isFinite(Date.parse(snapshot.generatedAt))
+  ) {
     throw new MasaSnapshotInputError("Snapshot generatedAt must be a date-time.");
   }
-  if (snapshot.mode.trim().length === 0) {
+  if (typeof snapshot.mode !== "string" || snapshot.mode.trim().length === 0) {
     throw new MasaSnapshotInputError("Snapshot mode must be explicit.");
+  }
+  if (
+    snapshot.originMode !== undefined &&
+    (typeof snapshot.originMode !== "string" || snapshot.originMode.trim().length === 0)
+  ) {
+    throw new MasaSnapshotInputError(
+      "Snapshot originMode must be a non-empty string when provided.",
+    );
   }
   if (snapshot.signals.length > MAX_MASA_SNAPSHOT_SIGNALS) {
     throw new MasaSnapshotInputError(

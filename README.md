@@ -13,7 +13,7 @@ The interface has five connected workspaces:
 - **Observe** groups sources into Cosmos, Atmosphere, Hydrosphere, Geosphere, Biosphere, Human activity, and Machine/infrastructure; it exposes value, unit, evidence kind, health, freshness, and institutional scope.
 - **Patch** shows the complete `Observation → Feature → Control signal → Processor → Output` relation, provides a deterministic clock/pulse/LFO/envelope/sample-and-hold bank, and gives every mapping an enable switch and bounded amount.
 - **Transform** loads a private local sound as a parent representation and sends it through a bounded rate/filter-Q/delay-time/delay-feedback material path whose automation follows each mapping's declared smoothing.
-- **Route** independently arms internal audio, triggers, control-frame JSON, MIDI projection, and a bounded MASA account.
+- **Route** independently arms internal audio, triggers, control-frame JSON, MIDI projection, and bounded MASA and Auditum Record accounts (including **Export Auditum** in the Export Console).
 - **Archive** stores up to twelve private browser-local observations for replay.
 
 Audio starts only after a user gesture. Stop and Panic remain available. Missing, malformed, or stale values are not silently interpreted as zero.
@@ -37,16 +37,18 @@ Packages:
 | Package | Responsibility |
 | --- | --- |
 | `@cosmoaudition/core` | source definitions, observations, normalization, indices, mappings, decisions |
-| `@cosmoaudition/masa` | bounded MASA record construction, validation, projections |
+| `@cosmoaudition/masa` | bounded MASA record construction, validation, projections, and Auditum Record (`org.sonicfieldlabs.cosmoaudition/1`) export |
 | `@cosmoaudition/audio-engine` | conservative synthesis, buses, control routing, imported-material processing |
 | `@cosmoaudition/midi-engine` | deterministic Standard MIDI File projection and opt-in live MIDI helpers |
 | `@cosmoaudition/ui-system` | source strata, epistemic marks, visual tokens |
-| `@cosmoaudition/api` | local provider boundary, fixtures, cache, snapshot and MASA routes |
+| `@cosmoaudition/api` | local provider boundary, fixtures, cache, snapshot, MASA, and Auditum Record routes |
 | `@cosmoaudition/web` | the observation, patch, transform, route, and archive instrument |
 
 The internal control domain is floating point. MIDI is an optional projection, not the canonical representation.
 
 Snapshots can request an allowlisted subset of the seventeen active API sources. Every emitted signal resolves through the versioned `cosmo/signal-catalog/v0.2` catalog at `/api/signals`, which declares its source, unit, sphere, epistemic status, temporal character, signal kind, and normalization envelope. Provider HTTP bodies, local cache files, fixtures, posted MASA snapshots, and imported audio are independently bounded. Fresh identical acquisitions are coalesced, and provider requests with declared concurrency keys are serialized.
+
+`GET /api/snapshot/auditum` projects the current bounded snapshot (linked to its validated MASA `MatterRecord`) into an Auditum Record v1.0-draft2 bundle descriptor under advisory profile `org.sonicfieldlabs.cosmoaudition/1` (implemented in `@cosmoaudition/masa`), preserving loopback security headers, omitting raw manual coordinates for locality privacy, keeping `heard_allowed: false` on non-human telemetry and modulation layers, supporting `?withheld=<channel-ids>` to suppress withheld readings, and adding a `Content-Disposition` attachment header when `?download=1` is requested. The Route workspace's Export Console exposes this endpoint via **Export Auditum** alongside **MASA record**, downloading a `.auditum.json` bundle descriptor.
 
 ## Source ethics and limits
 

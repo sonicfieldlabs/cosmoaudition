@@ -1520,6 +1520,33 @@ export function CosmoauditionApp() {
     }
   }
 
+  async function exportAuditum(): Promise<void> {
+    if (!snapshot) return;
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/snapshot/auditum?download=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...snapshot,
+          mappingRoutes: routes,
+          ...(engineRef.current
+            ? { previousOutputs: engineRef.current.getControlState() }
+            : {})
+        })
+      });
+      if (!response.ok) throw new Error(`Auditum export failed: HTTP ${response.status}`);
+      const bundle = await response.text();
+      downloadBlob(
+        `cosmoaudition-${Date.now()}.auditum.json`,
+        "application/json",
+        bundle
+      );
+      setMessage("Auditum Record bundle descriptor downloaded.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   return (
     <main className="cosmo-shell" aria-labelledby="app-title">
       <a className="skip-link" href="#cosmo-workspace">
@@ -1699,6 +1726,7 @@ export function CosmoauditionApp() {
             onExportMidi={exportMidi}
             onExportTriggers={exportTriggers}
             onExportMasa={() => void exportMasa()}
+            onExportAuditum={() => void exportAuditum()}
             triggerCount={recentTriggers.length}
             midiOutputs={midiOutputs}
             selectedMidiOutputId={selectedMidiOutputId}
@@ -2238,6 +2266,7 @@ function RouteWorkspace(props: {
   onExportMidi: () => void;
   onExportTriggers: () => void;
   onExportMasa: () => void;
+  onExportAuditum: () => void;
   triggerCount: number;
   midiOutputs: MidiOutputLike[];
   selectedMidiOutputId: string;
@@ -2300,6 +2329,7 @@ function RouteWorkspace(props: {
           <button type="button" disabled={!props.snapshot || !props.outputs.triggers || props.triggerCount === 0} onClick={props.onExportTriggers}>Triggers ({props.triggerCount})</button>
           <button type="button" disabled={!props.snapshot || !props.outputs.midi} onClick={props.onExportMidi}>MIDI file</button>
           <button type="button" className="primary" disabled={!props.snapshot || !props.outputs.masa} onClick={props.onExportMasa}>MASA record</button>
+          <button type="button" disabled={!props.snapshot} onClick={props.onExportAuditum}>Export Auditum</button>
         </div>
       </div>
 
